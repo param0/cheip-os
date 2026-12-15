@@ -37,7 +37,9 @@ use smithay::delegate_shm;
 use smithay::delegate_xdg_shell;
 use smithay::delegate_viewporter;
 use smithay::wayland::viewporter::{ViewportCachedState, ViewporterState};
+use smithay::backend::input::ButtonState;
 use smithay::input::keyboard::{FilterResult, XkbConfig};
+use smithay::input::pointer::{ButtonEvent, MotionEvent as PtrMotionEvent};
 use smithay::input::touch::{DownEvent, MotionEvent, UpEvent};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -50,8 +52,9 @@ use smithay::utils::{Logical, Point, Serial, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::dmabuf::{get_dmabuf, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::compositor::{
-    get_parent, with_states, with_surface_tree_downward, BufferAssignment, CompositorClientState, Damage,
-    CompositorHandler, CompositorState, SubsurfaceCachedState, SurfaceAttributes, TraversalAction,
+    get_parent, with_states, with_surface_tree_downward, with_surface_tree_upward, BufferAssignment,
+    CompositorClientState, Damage, CompositorHandler, CompositorState, SubsurfaceCachedState, SurfaceAttributes,
+    SurfaceData, TraversalAction,
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::selection::data_device::{
@@ -125,6 +128,10 @@ pub enum ToWl {
     Chord(Vec<u32>, u32),
     /// Window size in points (the space under the status bar)
     Size { w: i32, h: i32 },
+    /// Register or resize a floating overlay window (multi-window DeX)
+    FloatSet { id: u32, w: i32, h: i32 },
+    /// Remove a window from floating overlays
+    FloatRemove(u32),
     /// Ask the app to close the window
     Close { id: u32 },
     /// The shell shows this window (frames are made only for it)
@@ -277,10 +284,14 @@ struct State {
     next_id: u32,
     shown: Option<u32>,
     size: (i32, i32),
+    floats: HashMap<u32, (i32, i32)>,
     ui: Box<dyn Fn(ToUi) + Send>,
     taken: Arc<AtomicBool>,
     start: Instant,
     touch_focus: HashMap<i32, (WlSurface, Point<f64, Logical>)>,
+    /// pointer button currently held and which touch slot owns it (for popups & desktop apps like OBS / Steam)
+    ptr_down: bool,
+    ptr_slot: Option<i32>,
     /// textures from app buffers in the shell (zero copy)
     gpu: bool,
     held: HashMap<u64, wl_buffer::WlBuffer>,
@@ -313,6 +324,108 @@ impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _: &wl_buffer::WlBuffer) {}
 }
 
+fn ingest_surface_buffer(states: &SurfaceData) {
+    // Copy the new buffer out of the client's memory at once and give it
+    // back: the app can draw the next frame into it meanwhile
+    // a viewport scales the surface: its surface damage can't be
+    // mapped to buffer pixels one to one
+    let scaled = {
+        let mut vp = states.cached_state.get::<ViewportCachedState>();
+        let v = vp.current();
+        v.src.is_some() || v.dst.is_some()
+    };
+    let mut guard = states.cached_state.get::<SurfaceAttributes>();
+    let attrs = guard.current();
+    let scale = attrs.buffer_scale.max(1);
+    let transformed = attrs.buffer_transform != wl_output::Transform::Normal;
+    // damage piles up from commit to commit until it is taken: taken
+    // here every time (it grew without end before)
+    let damage: Vec<Damage> = attrs.damage.drain(..).collect();
+    if let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.take() {
+        let px = states.data_map.get_or_insert_threadsafe(|| Mutex::new(SurfacePixels::default()));
+        let mut px = px.lock().unwrap();
+        if let Ok(dma) = get_dmabuf(&buf) {
+            if GPU.load(Ordering::Relaxed) {
+                // zero copy: the shell samples the buffer itself
+                let slot = states.data_map.get_or_insert_threadsafe(|| Mutex::new(None::<SurfaceDma>));
+                let mut slot = slot.lock().unwrap();
+                if let Some(old) = slot.take() {
+                    if old.fresh {
+                        old.buf.release();
+                    }
+                }
+                *slot = Some(SurfaceDma { buf: buf.clone(), dma: dma.clone(), fresh: true, scale });
+                px.w = 0;
+                return;
+            }
+            copy_dmabuf(dma, &mut px, scale);
+        }
+        if let Some(slot) = states.data_map.get::<Mutex<Option<SurfaceDma>>>() {
+            if let Some(old) = slot.lock().unwrap().take() {
+                if old.fresh {
+                    old.buf.release();
+                }
+            }
+        }
+        let gpu = GPU.load(Ordering::Relaxed);
+        let _ = with_buffer_contents(&buf, |ptr, len, d| {
+            let (w, h, stride, off) = (d.width, d.height, d.stride, d.offset);
+            if w <= 0 || h <= 0 || stride < w * 4 || (off + stride * h) as usize > len {
+                return;
+            }
+            // ARGB/XRGB8888 are B G R A in memory, ABGR/XBGR8888 are
+            // R G B A: the GPU path keeps the app's order (the texture
+            // upload takes either), the CPU path needs RGBA
+            let src_bgra = matches!(d.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888);
+            let opaque = matches!(d.format, wl_shm::Format::Xrgb8888 | wl_shm::Format::Xbgr8888);
+            let keep_bgra = gpu && src_bgra;
+            let src = unsafe { std::slice::from_raw_parts(ptr.add(off as usize), (stride * h) as usize) };
+            let full_rect = Rect { x: 0, y: 0, w, h };
+            // the whole buffer when the kept picture can't take a part:
+            // new size, other byte order, never filled
+            let same = px.w == w && px.h == h && px.bgra == keep_bgra && px.version > 0;
+            let rects = if same { buffer_damage(&damage, scale, scaled, transformed, w, h) } else { None };
+            let rects = rects.unwrap_or_else(|| vec![full_rect]);
+            {
+                let mut pixels = px.pixels.lock().unwrap();
+                let need = (w * h * 4) as usize;
+                if pixels.len() != need {
+                    // a new size: a new buffer (the UI may still upload
+                    // from the old one, it holds its own Arc)
+                    drop(pixels);
+                    px.pixels = Arc::new(Mutex::new(vec![0u8; need]));
+                    pixels = px.pixels.lock().unwrap();
+                }
+                for r in &rects {
+                    copy_rect(src, stride as usize, &mut pixels, w as usize, *r, src_bgra != keep_bgra, opaque);
+                }
+            }
+            if !same {
+                px.damage.clear();
+            }
+            px.damage.extend(rects.iter().map(|r| (r.y, r.y + r.h)));
+            // rows from many commits: merged now and then, so a scene
+            // never carries a long list
+            if px.damage.len() > 64 {
+                let d = std::mem::take(&mut px.damage);
+                px.damage = merge_rows(d);
+            }
+            px.w = w;
+            px.h = h;
+            px.bgra = keep_bgra;
+            px.scale = scale;
+            px.version += 1;
+        });
+        buf.release();
+    } else if let Some(BufferAssignment::Removed) = attrs.buffer.take() {
+        if let Some(px) = states.data_map.get::<Mutex<SurfacePixels>>() {
+            let mut px = px.lock().unwrap();
+            px.w = 0;
+            px.h = 0;
+        }
+    }
+}
+
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor
@@ -321,107 +434,17 @@ impl CompositorHandler for State {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
     fn commit(&mut self, surface: &WlSurface) {
-        // Copy the new buffer out of the client's memory at once and give it
-        // back: the app can draw the next frame into it meanwhile
-        with_states(surface, |states| {
-            // a viewport scales the surface: its surface damage can't be
-            // mapped to buffer pixels one to one
-            let scaled = {
-                let mut vp = states.cached_state.get::<ViewportCachedState>();
-                let v = vp.current();
-                v.src.is_some() || v.dst.is_some()
-            };
-            let mut guard = states.cached_state.get::<SurfaceAttributes>();
-            let attrs = guard.current();
-            let scale = attrs.buffer_scale.max(1);
-            let transformed = attrs.buffer_transform != wl_output::Transform::Normal;
-            // damage piles up from commit to commit until it is taken: taken
-            // here every time (it grew without end before)
-            let damage: Vec<Damage> = attrs.damage.drain(..).collect();
-            if let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.take() {
-                let px = states.data_map.get_or_insert_threadsafe(|| Mutex::new(SurfacePixels::default()));
-                let mut px = px.lock().unwrap();
-                if let Ok(dma) = get_dmabuf(&buf) {
-                    if GPU.load(Ordering::Relaxed) {
-                        // zero copy: the shell samples the buffer itself
-                        let slot = states.data_map.get_or_insert_threadsafe(|| Mutex::new(None::<SurfaceDma>));
-                        let mut slot = slot.lock().unwrap();
-                        if let Some(old) = slot.take() {
-                            if old.fresh {
-                                old.buf.release();
-                            }
-                        }
-                        *slot = Some(SurfaceDma { buf: buf.clone(), dma: dma.clone(), fresh: true, scale });
-                        px.w = 0;
-                        return;
-                    }
-                    copy_dmabuf(dma, &mut px, scale);
-                }
-                if let Some(slot) = states.data_map.get::<Mutex<Option<SurfaceDma>>>() {
-                    if let Some(old) = slot.lock().unwrap().take() {
-                        if old.fresh {
-                            old.buf.release();
-                        }
-                    }
-                }
-                let gpu = GPU.load(Ordering::Relaxed);
-                let _ = with_buffer_contents(&buf, |ptr, len, d| {
-                    let (w, h, stride, off) = (d.width, d.height, d.stride, d.offset);
-                    if w <= 0 || h <= 0 || stride < w * 4 || (off + stride * h) as usize > len {
-                        return;
-                    }
-                    // ARGB/XRGB8888 are B G R A in memory, ABGR/XBGR8888 are
-                    // R G B A: the GPU path keeps the app's order (the texture
-                    // upload takes either), the CPU path needs RGBA
-                    let src_bgra = matches!(d.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888);
-                    let opaque = matches!(d.format, wl_shm::Format::Xrgb8888 | wl_shm::Format::Xbgr8888);
-                    let keep_bgra = gpu && src_bgra;
-                    let src = unsafe { std::slice::from_raw_parts(ptr.add(off as usize), (stride * h) as usize) };
-                    let full_rect = Rect { x: 0, y: 0, w, h };
-                    // the whole buffer when the kept picture can't take a part:
-                    // new size, other byte order, never filled
-                    let same = px.w == w && px.h == h && px.bgra == keep_bgra && px.version > 0;
-                    let rects = if same { buffer_damage(&damage, scale, scaled, transformed, w, h) } else { None };
-                    let rects = rects.unwrap_or_else(|| vec![full_rect]);
-                    {
-                        let mut pixels = px.pixels.lock().unwrap();
-                        let need = (w * h * 4) as usize;
-                        if pixels.len() != need {
-                            // a new size: a new buffer (the UI may still upload
-                            // from the old one, it holds its own Arc)
-                            drop(pixels);
-                            px.pixels = Arc::new(Mutex::new(vec![0u8; need]));
-                            pixels = px.pixels.lock().unwrap();
-                        }
-                        for r in &rects {
-                            copy_rect(src, stride as usize, &mut pixels, w as usize, *r, src_bgra != keep_bgra, opaque);
-                        }
-                    }
-                    if !same {
-                        px.damage.clear();
-                    }
-                    px.damage.extend(rects.iter().map(|r| (r.y, r.y + r.h)));
-                    // rows from many commits: merged now and then, so a scene
-                    // never carries a long list
-                    if px.damage.len() > 64 {
-                        let d = std::mem::take(&mut px.damage);
-                        px.damage = merge_rows(d);
-                    }
-                    px.w = w;
-                    px.h = h;
-                    px.bgra = keep_bgra;
-                    px.scale = scale;
-                    px.version += 1;
-                });
-                buf.release();
-            } else if let Some(BufferAssignment::Removed) = attrs.buffer.take() {
-                if let Some(px) = states.data_map.get::<Mutex<SurfacePixels>>() {
-                    let mut px = px.lock().unwrap();
-                    px.w = 0;
-                    px.h = 0;
-                }
-            }
-        });
+        // Walk the committed surface and all child subsurfaces: synchronized
+        // subsurfaces (e.g. Flutter / GTK GLArea) only apply their cached
+        // buffer when the parent commits, so ingesting only `surface` missed
+        // their NewBuffer and never released it.
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, states, _| ingest_surface_buffer(states),
+            |_, _, _| true,
+        );
         // Mark the window this surface belongs to
         let mut root = surface.clone();
         while let Some(p) = get_parent(&root) {
@@ -479,12 +502,34 @@ impl XdgShellHandler for State {
                 return;
             }
         }
-        self.next_id += 1;
-        let id = self.next_id;
         let app_id = with_states(surface.wl_surface(), |s| {
             s.data_map.get::<XdgToplevelSurfaceData>().and_then(|d| d.lock().ok().and_then(|d| d.app_id.clone()))
         })
         .unwrap_or_default();
+        // Portal file-chooser dialogs (xdg-desktop-portal-gtk) OR secondary windows
+        // opened by the currently active app without set_parent() (Steam, OBS, GTK/Qt dialogs):
+        // stack them over the currently shown app so they appear immediately and return to it on close
+        if let Some(shown_id) = self.shown {
+            let is_portal = app_id.to_lowercase().contains("portal");
+            let same_client = self.wins.iter().find(|w| w.id == shown_id)
+                .map(|w| w.top.wl_surface().client() == surface.wl_surface().client())
+                .unwrap_or(false);
+            if is_portal || same_client {
+                if let Some(w) = self.wins.iter_mut().find(|w| w.id == shown_id) {
+                    self.output.enter(surface.wl_surface());
+                    let old = std::mem::replace(&mut w.top, surface);
+                    w.under.push(old);
+                    w.dirty = true;
+                    let s = w.top.wl_surface().clone();
+                    if let Some(k) = self.seat.get_keyboard() {
+                        k.set_focus(self, Some(s), SERIAL_COUNTER.next_serial());
+                    }
+                    return;
+                }
+            }
+        }
+        self.next_id += 1;
+        let id = self.next_id;
         self.output.enter(surface.wl_surface());
         if let Some(k) = self.seat.get_keyboard() {
             k.set_focus(self, Some(surface.wl_surface().clone()), SERIAL_COUNTER.next_serial());
@@ -503,6 +548,26 @@ impl XdgShellHandler for State {
             with_states(surface.wl_surface(), |s| {
                 smithay::wayland::compositor::send_surface_state(surface.wl_surface(), s, 1, Transform::Normal);
             });
+        }
+        // If xdg-desktop-portal-gtk set its app_id after new_toplevel, stack it
+        // onto the currently shown window so the FileChooser appears immediately
+        if app_id.to_lowercase().contains("portal") {
+            if let Some(shown_id) = self.shown {
+                if let Some(pos) = self.wins.iter().position(|w| w.top == surface && w.id != shown_id) {
+                    let portal_win = self.wins.remove(pos);
+                    let portal_id = portal_win.id;
+                    if let Some(w) = self.wins.iter_mut().find(|w| w.id == shown_id) {
+                        let old = std::mem::replace(&mut w.top, portal_win.top);
+                        w.under.push(old);
+                        w.dirty = true;
+                        let s = w.top.wl_surface().clone();
+                        if let Some(k) = self.seat.get_keyboard() {
+                            k.set_focus(self, Some(s), SERIAL_COUNTER.next_serial());
+                        }
+                        (self.ui)(ToUi::Closed { id: portal_id });
+                    }
+                }
+            }
         }
     }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -551,6 +616,7 @@ impl XdgShellHandler for State {
             parent = get_parent(&p);
         }
         if let Some(id) = id {
+            self.output.enter(surface.wl_surface());
             self.popups.push((surface, id));
         }
     }
@@ -775,9 +841,10 @@ fn debug_tree(surface: &WlSurface, off: Point<i32, Logical>) {
     eprintln!("wl tree (offset {},{}): {}", off.x, off.y, lines.join(" | "));
 }
 
-/// Draw a surface tree into `out` (RGBA, ow x oh pixels) at `at` (points)
+/// Draw a surface tree into `out` (RGBA, ow x oh pixels) at `at` (points),
+/// bottom-to-top so subsurfaces placed above the parent paint over it
 fn paint_tree(surface: &WlSurface, at: Point<i32, Logical>, out: &mut [u8], ow: i32, oh: i32) {
-    with_surface_tree_downward(
+    with_surface_tree_upward(
         surface,
         at,
         |_, states, loc| {
@@ -895,30 +962,48 @@ impl State {
                 send_frames(Some(p.wl_surface()), t);
             }
         }
+        let float_ids: Vec<u32> = self.floats.keys().copied().collect();
+        for fid in float_ids {
+            if fid != id {
+                send_frames(w_surface(&self.wins, fid).as_ref(), t);
+                for (p, pid) in &self.popups {
+                    if *pid == fid {
+                        send_frames(Some(p.wl_surface()), t);
+                    }
+                }
+            }
+        }
     }
 
-    fn compose(&mut self) {
-        self.frame_done();
-        let Some(id) = self.shown else { return };
-        if self.awaiting.is_some() || !self.taken.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(w) = self.wins.iter_mut().find(|w| w.id == id && w.dirty) else { return };
+    fn compose_cpu(&mut self, id: u32, size: (i32, i32), set_taken: bool) -> bool {
+        let Some(w) = self.wins.iter_mut().find(|w| w.id == id && w.dirty) else { return false };
         w.dirty = false;
-        if self.gpu {
-            let sent = self.compose_scene(id);
-            self.awaiting = Some((id, Instant::now(), sent));
-            return;
-        }
-        let (ow, oh) = (self.size.0 * SCALE, self.size.1 * SCALE);
-        // drawn straight into the buffer the shell's image takes: no copy on
-        // the UI side
+        // For floating miniature windows, expand the capture canvas to the app's actual committed
+        // xdg geometry when an app enforces a larger minimum width (e.g. PrismLauncher / OBS),
+        // so ZERO edges are ever cropped and the whole window scales cleanly into the miniature!
+        let (cw, ch) = with_states(w.top.wl_surface(), |s| {
+            s.cached_state
+                .get::<smithay::wayland::shell::xdg::SurfaceCachedState>()
+                .current()
+                .geometry
+                .map(|g| (g.size.w, g.size.h))
+                .unwrap_or((0, 0))
+        });
+        let lw = if !set_taken && cw > 64 { size.0.max(cw).min(1280) } else { size.0.max(64) };
+        let lh = if !set_taken && ch > 64 { size.1.max(ch).min(1280) } else { size.1.max(64) };
+        let (ow, oh) = (lw * SCALE, lh * SCALE);
         let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(ow as u32, oh as u32);
         let off = geometry_offset(&w.top);
         if std::env::var_os("CHEIP_WL_DEBUG").is_some() {
             debug_tree(w.top.wl_surface(), off);
         }
         let out = buf.make_mut_bytes();
+        // If a dialog/modal is stacked over a parent window, paint the parent underneath
+        // so smaller dialogs don't leave black background around them
+        if let Some(parent_top) = w.under.last() {
+            let poff = geometry_offset(parent_top);
+            paint_tree(parent_top.wl_surface(), Point::from((-poff.x, -poff.y)), out, ow, oh);
+        }
         paint_tree(w.top.wl_surface(), Point::from((-off.x, -off.y)), out, ow, oh);
         for (p, pid) in &self.popups {
             if *pid != id {
@@ -927,9 +1012,45 @@ impl State {
             let g = p.with_pending_state(|s| s.geometry);
             paint_tree(p.wl_surface(), Point::from((g.loc.x - off.x, g.loc.y - off.y)), out, ow, oh);
         }
-        self.taken.store(false, Ordering::Release);
+        if set_taken {
+            self.taken.store(false, Ordering::Release);
+        }
         (self.ui)(ToUi::Frame { id, buf });
-        self.awaiting = Some((id, Instant::now(), true));
+        true
+    }
+
+    fn compose(&mut self) {
+        self.frame_done();
+        // Always allow all floating windows to update independently in parallel (DeX multi-window!)
+        let floats: Vec<(u32, (i32, i32))> = self.floats.iter().map(|(&k, &v)| (k, v)).collect();
+        for (fid, fsize) in floats {
+            if Some(fid) != self.shown {
+                if self.compose_cpu(fid, fsize, false) {
+                    let t = self.start.elapsed().as_millis() as u32;
+                    send_frames(w_surface(&self.wins, fid).as_ref(), t);
+                    for (p, pid) in &self.popups {
+                        if *pid == fid {
+                            send_frames(Some(p.wl_surface()), t);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(id) = self.shown else { return };
+        if self.awaiting.is_some() || !self.taken.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(w) = self.wins.iter_mut().find(|w| w.id == id && w.dirty) else { return };
+        if self.gpu {
+            w.dirty = false;
+            let sent = self.compose_scene(id);
+            self.awaiting = Some((id, Instant::now(), sent));
+            return;
+        }
+        let sz = self.size;
+        if self.compose_cpu(id, sz, true) {
+            self.awaiting = Some((id, Instant::now(), true));
+        }
     }
 
     /// GPU path: every surface of the window as its own layer. Returns false
@@ -944,10 +1065,10 @@ impl State {
                 roots.push((p.wl_surface().clone(), Point::from((g.loc.x - off.x, g.loc.y - off.y))));
             }
         }
-        // surfaces in drawing order with their place
+        // surfaces in drawing order (bottom-to-top) with their place
         let mut list: Vec<(WlSurface, Point<i32, Logical>)> = Vec::new();
         for (root, at) in &roots {
-            with_surface_tree_downward(
+            with_surface_tree_upward(
                 root,
                 *at,
                 |_, states, loc| {
@@ -1092,20 +1213,85 @@ impl State {
         let t = self.start.elapsed().as_millis() as u32;
         match msg {
             ToWl::Touch { id, kind, slot, x, y } => {
-                let Some(touch) = self.seat.get_touch() else { return };
                 let loc: Point<f64, Logical> = (x, y).into();
+                // Check app_id on the root window (w.under[0] when a dialog is open!) so child dialogs
+                // (e.g. OBS Settings, Properties, Delete confirmation) keep wl_pointer input too
+                let is_pointer_app = self.wins.iter().find(|w| w.id == id).map(|w| {
+                    let root_top = w.under.first().unwrap_or(&w.top);
+                    with_states(root_top.wl_surface(), |s| {
+                        s.data_map
+                            .get::<XdgToplevelSurfaceData>()
+                            .and_then(|d| d.lock().ok().and_then(|d| d.app_id.clone()))
+                            .unwrap_or_default()
+                    })
+                    .to_lowercase()
+                }).map(|a| {
+                    // Only desktop pointer-driven Qt/X11-style apps get wl_pointer;
+                    // Minecraft (SDL3 Wayland + TouchController) MUST receive native wl_touch!
+                    a.contains("obs")
+                        || a.contains("steam")
+                        || a.contains("prism")
+                }).unwrap_or(false);
+
+                if self.ptr_slot.is_none() || self.ptr_slot == Some(slot) {
+                    let focus_now = self.surface_at(id, x, y);
+                    let is_popup = focus_now.as_ref().map(|(s, _)| {
+                        self.popups.iter().any(|(p, pid)| *pid == id && p.wl_surface() == s)
+                    }).unwrap_or(false);
+                    let use_ptr = is_pointer_app || is_popup || (kind != 0 && self.ptr_down);
+                    if use_ptr {
+                        if let Some(ptr) = self.seat.get_pointer() {
+                            match kind {
+                                0 => {
+                                    self.ptr_down = true;
+                                    self.ptr_slot = Some(slot);
+                                    if let Some(k) = self.seat.get_keyboard() {
+                                        if let Some(top_surf) = self.wins.iter().find(|w| w.id == id).map(|w| w.top.wl_surface().clone()) {
+                                            if k.current_focus().as_ref() != Some(&top_surf) {
+                                                k.set_focus(self, Some(top_surf), SERIAL_COUNTER.next_serial());
+                                            }
+                                        }
+                                    }
+                                    ptr.motion(self, focus_now, &PtrMotionEvent { location: loc, serial: SERIAL_COUNTER.next_serial(), time: t });
+                                    ptr.button(self, &ButtonEvent { button: 0x110, state: ButtonState::Pressed, serial: SERIAL_COUNTER.next_serial(), time: t });
+                                    ptr.frame(self);
+                                }
+                                1 => {
+                                    ptr.motion(self, focus_now, &PtrMotionEvent { location: loc, serial: SERIAL_COUNTER.next_serial(), time: t });
+                                    ptr.frame(self);
+                                }
+                                _ => {
+                                    self.ptr_down = false;
+                                    self.ptr_slot = None;
+                                    ptr.motion(self, focus_now, &PtrMotionEvent { location: loc, serial: SERIAL_COUNTER.next_serial(), time: t });
+                                    ptr.button(self, &ButtonEvent { button: 0x110, state: ButtonState::Released, serial: SERIAL_COUNTER.next_serial(), time: t });
+                                    ptr.frame(self);
+                                }
+                            }
+                            return;
+                        }
+                    } else if kind == 0 {
+                        // Keep pointer position synced on touch down so menus opened by touch appear at the right spot
+                        if let Some(ptr) = self.seat.get_pointer() {
+                            ptr.motion(self, focus_now, &PtrMotionEvent { location: loc, serial: SERIAL_COUNTER.next_serial(), time: t });
+                            ptr.frame(self);
+                        }
+                    }
+                }
+
+                let Some(touch) = self.seat.get_touch() else { return };
                 match kind {
                     0 => {
                         let focus = self.surface_at(id, x, y);
                         if let Some(f) = &focus {
                             self.touch_focus.insert(slot, f.clone());
+                            // Keep keyboard focus on the toplevel window (NEVER move keyboard focus
+                            // to an xdg_popup, otherwise GTK/Qt/Steam immediately dismiss the menu!)
                             if let Some(k) = self.seat.get_keyboard() {
-                                let mut root = f.0.clone();
-                                while let Some(p) = get_parent(&root) {
-                                    root = p;
-                                }
-                                if k.current_focus().as_ref() != Some(&root) {
-                                    k.set_focus(self, Some(root), SERIAL_COUNTER.next_serial());
+                                if let Some(top_surf) = self.wins.iter().find(|w| w.id == id).map(|w| w.top.wl_surface().clone()) {
+                                    if k.current_focus().as_ref() != Some(&top_surf) {
+                                        k.set_focus(self, Some(top_surf), SERIAL_COUNTER.next_serial());
+                                    }
                                 }
                             }
                         }
@@ -1153,9 +1339,24 @@ impl State {
             ToWl::Size { w, h } => {
                 self.size = (w, h);
                 for win in &self.wins {
+                    if self.floats.contains_key(&win.id) {
+                        continue;
+                    }
                     win.top.with_pending_state(|s| s.size = Some((w, h).into()));
                     win.top.send_pending_configure();
                 }
+            }
+            ToWl::FloatSet { id, w, h } => {
+                let sz = (w.max(120), h.max(120));
+                self.floats.insert(id, sz);
+                if let Some(win) = self.wins.iter_mut().find(|win| win.id == id) {
+                    win.top.with_pending_state(|s| s.size = Some(sz.into()));
+                    win.top.send_pending_configure();
+                    win.dirty = true;
+                }
+            }
+            ToWl::FloatRemove(id) => {
+                self.floats.remove(&id);
             }
             ToWl::Close { id } => {
                 if let Some(w) = self.wins.iter().find(|w| w.id == id) {
@@ -1181,6 +1382,8 @@ impl State {
                 // next scene goes out even if the app changed nothing
                 self.last_layout.clear();
                 if let Some(w) = id.and_then(|id| self.wins.iter_mut().find(|w| w.id == id)) {
+                    w.top.with_pending_state(|s| s.size = Some(self.size.into()));
+                    w.top.send_pending_configure();
                     w.dirty = true;
                 }
             }
@@ -1405,6 +1608,7 @@ pub fn start(ui: impl Fn(ToUi) + Send + 'static) -> Option<Handle> {
             let mut seat = seat_state.new_wl_seat(&dh, "cheip");
             let _ = seat.add_keyboard(XkbConfig::default(), 400, 40);
             let _ = seat.add_touch();
+            let _ = seat.add_pointer();
             let output = Output::new(
                 "cheip".into(),
                 PhysicalProperties { size: (62, 110).into(), subpixel: Subpixel::Unknown, make: "Cheip".into(), model: "Phone".into() },
@@ -1439,10 +1643,13 @@ pub fn start(ui: impl Fn(ToUi) + Send + 'static) -> Option<Handle> {
                 next_id: 0,
                 shown: None,
                 size: (360, 612),
+                floats: HashMap::new(),
                 ui: Box::new(ui),
                 taken: taken2,
                 start: Instant::now(),
                 touch_focus: HashMap::new(),
+                ptr_down: false,
+                ptr_slot: None,
                 gpu: false,
                 held: HashMap::new(),
                 next_token: 0,

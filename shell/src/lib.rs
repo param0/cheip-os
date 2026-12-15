@@ -12,7 +12,7 @@ pub mod camera;
 #[cfg(feature = "native")]
 pub mod vault;
 #[cfg(feature = "native")]
-pub mod ctl_camera;
+// Replaced by ctl_cam (4-camera cerro backend)
 pub mod calendar;
 pub mod controller;
 pub mod ctl_comm;
@@ -25,6 +25,8 @@ pub mod ctl_bright;
 pub mod ctl_battery;
 #[cfg(feature = "native")]
 pub mod ctl_wl;
+#[cfg(feature = "native")]
+pub mod ctl_cam;
 #[cfg(feature = "native")]
 pub mod ctl_browser;
 /// Web demo (no native browser): no websites on the home
@@ -74,6 +76,7 @@ pub mod ctl_clock;
 pub mod ctl_sleep;
 pub mod ctl_detox;
 pub mod ctl_share;
+pub mod kbd_t9;
 pub mod linux_apps;
 pub mod games;
 pub mod ctl_games;

@@ -179,7 +179,7 @@ export component StatusBar inherits Rectangle {
                 }
             }
         }
-        if Sys.has-battery && root.pct: Text {
+        if Sys.has-battery && (root.pct || Sys.show-battery-pct): Text {
             text: Sys.battery + "%"; color: root.fg; font-family: Theme.body; font-size: 13px; font-weight: 600; vertical-alignment: center;
         }
         if Sys.has-battery: Battery { y: (28px - self.height) / 2; fg: root.fg; }
@@ -254,8 +254,16 @@ export component AppIcon inherits Rectangle {
     if root.app.has-picture: Rectangle {
         width: root.size; height: root.size;
         border-radius: Style.icon-shape == 0 ? root.size / 2 : root.size * 0.32;
+        background: root.pack == 1 ? transparent : root.bg;
+        border-width: root.pack == 3 ? 1.5px : 0px;
+        border-color: Theme.outline;
         clip: true;
-        Image { source: root.app.picture; width: root.size; height: root.size; image-fit: cover; }
+        Image {
+            source: root.app.picture;
+            width: root.pack == 1 ? root.size : root.size * 0.86;
+            height: root.pack == 1 ? root.size : root.size * 0.86;
+            image-fit: contain;
+        }
     }
     // a folder: frosted tile with up to four small icons, like the Pixel
     if root.app.folder: Rectangle {
@@ -268,7 +276,7 @@ export component AppIcon inherits Rectangle {
             x: root.size * 0.12 + mod(j, 2) * (self.m + root.size * 0.04);
             y: root.size * 0.12 + floor(j / 2) * (self.m + root.size * 0.04);
             width: self.m; height: self.m; border-radius: self.m / 2;
-            background: k.has-picture ? transparent : (root.pack == 1 ? k.tone : Theme.primary-container);
+            background: (k.has-picture && root.pack == 1) ? transparent : (root.pack == 1 ? k.tone : Theme.primary-container);
             clip: true;
             if k.has-picture: Image { source: k.picture; width: parent.width; height: parent.height; image-fit: cover; }
             if !k.has-picture: Icon { d: k.glyph; size: parent.width * 0.6; tint: root.pack == 1 ? k.tone-on : Theme.on-primary-container; }

@@ -106,8 +106,8 @@ slint-build = "1.19"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
+lto = false
+codegen-units = 8
 strip = true
 # unwind: a panic in a background reader must not take the whole interface down
 panic = "unwind"

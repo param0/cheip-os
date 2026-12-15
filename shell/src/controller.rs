@@ -7,7 +7,7 @@ use crate::system as sys;
 use crate::update;
 use crate::*;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, Timelike};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -290,6 +290,10 @@ pub fn glyph(ui: &AppWindow, id: &str) -> SharedString {
         "android" => i.get_android_f(),
         "alarm" => i.get_alarm_f(),
         "gps" => i.get_location_f(),
+        "dex" => i.get_devices_f(),
+        "float" => i.get_tabs_f(),
+        "scale" => i.get_font_f(),
+        "labels" => i.get_text(),
         _ => i.get_android_f(),
     }
 }
@@ -308,19 +312,23 @@ impl State {
             toggles: vec![
                 Toggle { id: "wifi", label: "Internet", on: wifi },
                 Toggle { id: "bt", label: "Bluetooth", on: false },
-                Toggle { id: "dnd", label: "Do Not Disturb", on: false },
-                Toggle { id: "dark", label: "Dark theme", on: true },
+                Toggle { id: "dex", label: "DeX", on: false },
+                Toggle { id: "rot", label: "Rotate", on: false },
+                Toggle { id: "float", label: "Window", on: false },
+                Toggle { id: "scale", label: "Scale", on: false },
+                Toggle { id: "dark", label: "Dark", on: true },
                 Toggle { id: "torcia", label: "Flashlight", on: false },
+                Toggle { id: "dnd", label: "DND", on: false },
+                Toggle { id: "labels", label: "Labels", on: true },
                 Toggle { id: "dati", label: "Mobile data", on: false },
-                Toggle { id: "eco", label: "Battery Saver", on: false },
-                Toggle { id: "night", label: "Night Light", on: false },
-                Toggle { id: "rot", label: "Auto-rotate", on: false },
-                Toggle { id: "abright", label: "Adaptive brightness", on: false },
+                Toggle { id: "eco", label: "Saver", on: false },
+                Toggle { id: "night", label: "Night", on: false },
+                Toggle { id: "abright", label: "Auto bright", on: false },
+                Toggle { id: "airplane", label: "Airplane", on: false },
+                Toggle { id: "gps", label: "Location", on: false },
                 Toggle { id: "detox", label: "Detox", on: false },
-                Toggle { id: "airplane", label: "Airplane mode", on: false },
                 Toggle { id: "alarm", label: "Alarm", on: false },
                 Toggle { id: "android", label: "Android", on: false },
-                Toggle { id: "gps", label: "Location", on: false },
             ],
             recents: Vec::new(),
             search: String::new(),
@@ -757,8 +765,33 @@ pub fn on_key(k: crate::keys::Key) {
     let mut s = st.borrow_mut();
     match k {
         crate::keys::Key::Screenshot => {
+            let off = s.screen_off;
             drop(s);
-            take_screenshot(&ui);
+            if !off {
+                take_screenshot(&ui);
+            }
+        }
+        crate::keys::Key::PinchZoom(delta) => {
+            let off = s.screen_off;
+            drop(s);
+            if !off && ui.global::<Shell>().get_app_open() && ui.global::<Shell>().get_app_id() == "camera" {
+                let c = ui.global::<Cam>();
+                let next = (c.get_zoom() + delta).clamp(1.0, 5.0);
+                c.set_zoom(next);
+            }
+        }
+        crate::keys::Key::TouchFreeze(on) => {
+            drop(s);
+            if on {
+                ui.global::<Shell>().set_touch_freeze(true);
+            } else {
+                let w = ui.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(120), move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.global::<Shell>().set_touch_freeze(false);
+                    }
+                });
+            }
         }
         crate::keys::Key::VolumeUp => volume_step(&ui, &mut s, 1),
         crate::keys::Key::VolumeDown => volume_step(&ui, &mut s, -1),
@@ -879,26 +912,21 @@ pub fn on_key(k: crate::keys::Key) {
             let on = !s.screen_off;
             std::thread::spawn(move || {
                 sys::helper(&["ui", if on { "on" } else { "off" }]);
+                // Подготовленная задняя камера держится закреплённым
+                // питанием: удачный расклад сенсора живёт ровно до тех
+                // пор, пока с него не сняли питание. Пока экран горит,
+                // это окупается -- камера открывается сразу, без лотереи.
+                // На погашенном экране держать сенсор под током незачем.
+                if !on {
+                    sys::helper(&["cam-unpin"]);
+                }
             });
             // outside apps stop drawing while the screen is off
             #[cfg(feature = "native")]
             crate::ctl_wl::screen(&ui, !s.screen_off);
-            #[cfg(feature = "native")]
-            if s.screen_off && s.live {
-                let keep = standby_keep(&s);
-                let keep_android = s.recents.iter().any(|r| r.android && keep.contains(&r.id));
-                crate::ctl_wl::standby_enter(&keep, keep_android);
-            } else {
-                crate::ctl_wl::standby_leave();
-            }
-            // standby: a minute later, close every app but the two kept
-            if s.screen_off && s.live {
-                let t = slint::Timer::default();
-                t.start(slint::TimerMode::SingleShot, std::time::Duration::from_secs(60), standby_clean);
-                STANDBY.with(|x| *x.borrow_mut() = Some(t));
-            } else {
-                STANDBY.with(|x| *x.borrow_mut() = None);
-            }
+            // Note: on 12 GB RAM Nubia Z60 Ultra, do NOT SIGSTOP-freeze or kill
+            // Linux apps (Telegram, FlClashX VPN, OBS, etc.) on screen off!
+            let _ = standby_keep(&s);
         }
     }
 }
@@ -1940,17 +1968,27 @@ fn set_qs_order(st: &mut State, v: &[String]) {
 }
 
 pub fn push_toggles(ui: &AppWindow, st: &State) {
+    let sh = ui.global::<Shell>();
+    let style = ui.global::<Style>();
     let item = |t: &Toggle| {
-        // Night Light follows its Settings switch
         let pref = |k: &str| st.store.data.prefs.get(k).map(|v| v == "1").unwrap_or(false);
         let on = match t.id {
             "night" => pref("nightlight"),
-            "rot" => pref("autorotate"),
+            "rot" => ui.global::<Sys>().get_auto_rotate(),
+            "dex" => sh.get_dex_mode(),
+            "float" => sh.get_float_open(),
+            "labels" => style.get_labels(),
+            "scale" => sh.get_ui_scale().as_str() != "3",
             "abright" => pref("autobright"),
             "detox" => ui.global::<crate::DetoxG>().get_active(),
             _ => t.on,
         };
-        ToggleItem { id: t.id.into(), label: crate::i18n::tr(t.label).into(), glyph: glyph(ui, t.id), on }
+        let label: SharedString = if t.id == "scale" {
+            format!("{}x", sh.get_ui_scale()).into()
+        } else {
+            crate::i18n::tr(t.label).into()
+        };
+        ToggleItem { id: t.id.into(), label, glyph: glyph(ui, t.id), on }
     };
     let order = qs_order(st);
     let v: Vec<ToggleItem> = order.iter().filter_map(|id| st.toggles.iter().find(|t| t.id == id)).map(item).collect();
@@ -1986,6 +2024,120 @@ pub fn entries_for(ui: &AppWindow, ids: &[String]) -> Vec<AppEntry> {
         .collect()
 }
 
+thread_local! {
+    static ICON_CACHE: RefCell<std::collections::HashMap<(PathBuf, i32, u32), Image>> = RefCell::new(std::collections::HashMap::new());
+    static APPS_MTIME: RefCell<u64> = const { RefCell::new(0) };
+}
+
+fn desktop_dirs_mtime() -> u64 {
+    let mut h: u64 = 0;
+    let home_apps = crate::files::home().join(".local/share/applications");
+    for p in [std::path::Path::new("/usr/share/applications"), home_apps.as_path()] {
+        if let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified()) {
+            if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
+                h = h.wrapping_mul(31).wrapping_add(d.as_secs()).wrapping_add(d.subsec_nanos() as u64);
+            }
+        }
+    }
+    h
+}
+
+/// Load & optionally apply detailed Material You duotone theming, cached in memory
+/// so opening the All-Apps Drawer or refreshing apps has ZERO disk I/O and ZERO pixel-loop lag!
+fn load_app_icon(ui: &AppWindow, path: &std::path::Path) -> Option<Image> {
+    let pack = ui.global::<Style>().get_icon_pack();
+    let th = ui.global::<Theme>();
+    let key_col = if pack == 1 {
+        0u32
+    } else {
+        let c = th.get_primary_container();
+        ((c.red() as u32) << 16) | ((c.green() as u32) << 8) | (c.blue() as u32)
+    };
+    let key = (path.to_path_buf(), pack, key_col);
+    if let Some(cached) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(cached);
+    }
+    let img = Image::load_from_path(path).ok()?;
+    let themed = theme_app_icon(ui, img);
+    ICON_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(key, themed.clone());
+    });
+    Some(themed)
+}
+
+/// Generate a detailed, luminance-preserving Material You duotone themed icon
+/// from any full-color Linux/Android app PNG/SVG (keeps every internal detail sharp
+/// instead of turning opaque squares/circles into flat blobs!).
+fn theme_app_icon(ui: &AppWindow, img: Image) -> Image {
+    let pack = ui.global::<Style>().get_icon_pack();
+    if pack == 1 {
+        return img;
+    }
+    let Some(src) = img.to_rgba8() else { return img };
+    let (w, h) = (src.width(), src.height());
+    if w == 0 || h == 0 {
+        return img;
+    }
+    let th = ui.global::<Theme>();
+    let (bg, fg) = match pack {
+        0 => (th.get_primary_container(), th.get_on_primary_container()),
+        2 => (th.get_container_highest(), th.get_on_surface()),
+        _ => (th.get_surface(), th.get_primary()),
+    };
+    let (br, bgc, bb) = (bg.red() as f32, bg.green() as f32, bg.blue() as f32);
+    let (fr, fgc, fb) = (fg.red() as f32, fg.green() as f32, fg.blue() as f32);
+
+    let px = src.as_slice();
+    let mut min_l = 1.0f32;
+    let mut max_l = 0.0f32;
+    let mut border_sum = 0.0f32;
+    let mut border_n = 0u32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let p = px[(y * w + x) as usize];
+            if p.a < 28 {
+                continue;
+            }
+            let l = (0.299 * p.r as f32 + 0.587 * p.g as f32 + 0.114 * p.b as f32) / 255.0;
+            if l < min_l { min_l = l; }
+            if l > max_l { max_l = l; }
+            let near_edge = x < w / 8 || x >= w - w / 8 || y < h / 8 || y >= h - h / 8;
+            if near_edge {
+                border_sum += l;
+                border_n += 1;
+            }
+        }
+    }
+    let span = (max_l - min_l).max(0.08);
+    let invert = border_n > 0 && (border_sum / border_n as f32) > 0.62;
+
+    let mut out = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+    let dst = out.make_mut_slice();
+    for (i, p) in px.iter().enumerate() {
+        if p.a < 16 {
+            dst[i] = slint::Rgba8Pixel { r: 0, g: 0, b: 0, a: 0 };
+            continue;
+        }
+        let l = (0.299 * p.r as f32 + 0.587 * p.g as f32 + 0.114 * p.b as f32) / 255.0;
+        let mut t = ((l - min_l) / span).clamp(0.0, 1.0);
+        if invert {
+            t = 1.0 - t;
+        }
+        // Smooth S-curve contrast boost so logos/symbols pop crisply in duotone
+        t = t * t * (3.0 - 2.0 * t);
+        let r = (br + (fr - br) * t).clamp(0.0, 255.0) as u8;
+        let g = (bgc + (fgc - bgc) * t).clamp(0.0, 255.0) as u8;
+        let b = (bb + (fb - bb) * t).clamp(0.0, 255.0) as u8;
+        dst[i] = slint::Rgba8Pixel { r, g, b, a: p.a };
+    }
+    Image::from_rgba8(out)
+}
+
 fn entry(ui: &AppWindow, st: &State, id: &str, name: &str, android: bool, icon: Option<PathBuf>) -> AppEntry {
     if id.starts_with("folder.") {
         let cat = catalog();
@@ -1996,7 +2148,7 @@ fn entry(ui: &AppWindow, st: &State, id: &str, name: &str, android: bool, icon: 
             .take(4)
             .filter_map(|a| cat.iter().find(|(c, _, _, _)| c == a))
             .map(|(a, _, an, icon)| {
-                let pic = icon.as_deref().and_then(|p| Image::load_from_path(p).ok());
+                let pic = icon.as_deref().and_then(|p| load_app_icon(ui, p));
                 MiniIcon {
                     glyph: if *an { SharedString::new() } else { glyph(ui, a) },
                     has_picture: pic.is_some(),
@@ -2017,7 +2169,7 @@ fn entry(ui: &AppWindow, st: &State, id: &str, name: &str, android: bool, icon: 
             ..Default::default()
         };
     }
-    let picture = icon.as_deref().and_then(|p| Image::load_from_path(p).ok());
+    let picture = icon.as_deref().and_then(|p| load_app_icon(ui, p));
     // system apps in the current language (Android, Linux and web apps keep their own name)
     let shown = if SYSTEM_APPS.iter().any(|(a, _, _)| *a == id) { crate::i18n::tr(name) } else { name.to_string() };
     let name = shown.as_str();
@@ -2063,7 +2215,7 @@ pub fn catalog() -> Vec<(String, String, bool, Option<PathBuf>)> {
     let mut v: Vec<_> = SYSTEM_APPS
         .iter()
         .filter(|(id, _, _)| !removed(id))
-        .map(|(id, n, _)| (id.to_string(), n.to_string(), false, None))
+        .map(|(id, n, _)| (id.to_string(), crate::i18n::tr(n), false, None))
         .collect();
     DEMO_ANDROID.with(|d| {
         for (id, n) in d.borrow().iter() {
@@ -2121,7 +2273,7 @@ fn folder_name(a: &str, b: &str) -> String {
 }
 
 pub fn grid_apps(st: &State) -> Vec<(String, String, bool, Option<PathBuf>)> {
-    let cat = catalog();
+    let cat: Vec<_> = catalog().into_iter().filter(|(id, _, _, _)| !removed(id)).collect();
     let folders = live_folders(st, &cat);
     let mut all: Vec<_> = cat
         .into_iter()
@@ -2137,23 +2289,38 @@ pub fn grid_apps(st: &State) -> Vec<(String, String, bool, Option<PathBuf>)> {
 
 pub fn push_apps(ui: &AppWindow, st: &State) {
     let q = st.search.to_lowercase();
+    let cat = catalog();
     let grid: Vec<AppEntry> = if q.is_empty() {
         grid_apps(st).into_iter().map(|(id, n, a, icon)| entry(ui, st, &id, &n, a, icon)).collect()
     } else {
-        catalog().into_iter().filter(|(_, n, _, _)| n.to_lowercase().contains(&q)).map(|(id, n, a, icon)| entry(ui, st, &id, &n, a, icon)).collect()
+        cat.iter()
+            .filter(|(_, n, _, _)| n.to_lowercase().contains(&q))
+            .map(|(id, n, a, icon)| entry(ui, st, id, n, *a, icon.clone()))
+            .collect()
     };
-    let cat = catalog();
+    let mut drawer_src: Vec<_> = cat
+        .iter()
+        .filter(|(_, n, _, _)| q.is_empty() || n.to_lowercase().contains(&q))
+        .cloned()
+        .collect();
+    drawer_src.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    let drawer: Vec<AppEntry> = drawer_src
+        .into_iter()
+        .map(|(id, n, a, icon)| entry(ui, st, &id, &n, a, icon))
+        .collect();
     let dock = st
         .store
         .data
         .dock
         .iter()
+        .filter(|id| !removed(id))
         .filter_map(|id| cat.iter().find(|(c, _, _, _)| c == id))
         .map(|(id, n, a, icon)| entry(ui, st, id, n, *a, icon.clone()))
         .collect::<Vec<_>>();
     let g = ui.global::<Shell>();
     g.set_dock_full(dock.len() >= crate::store::DOCK_MAX);
     g.set_apps(model(grid));
+    g.set_drawer_apps(model(drawer));
     g.set_dock(model(dock));
 }
 
@@ -2642,7 +2809,7 @@ fn install_update(ui: &AppWindow, live: bool) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let _ = std::fs::remove_file("/run/cheip-update-progress");
-        let child = std::process::Command::new("doas").args(["/usr/libexec/cheip/cheip-helper", "update"]).spawn();
+        let child = std::process::Command::new("sudo").args(["-n", "/usr/libexec/cheip/cheip-helper", "update"]).spawn();
         let ok = match child {
             Ok(mut c) => loop {
                 // apk progress: the last "done/total" line
@@ -3037,6 +3204,12 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
             }
         });
         let w = ui.as_weak();
+        ui.global::<Kbd>().on_dismiss(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.global::<Shell>().set_wl_kb(false);
+            }
+        });
+        let w = ui.as_weak();
         ui.global::<Kbd>().on_click(move || {
             if let Some(ui) = w.upgrade() {
                 if ui.global::<Sys>().get_kbd_vibrate() {
@@ -3094,18 +3267,217 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
                 ui.global::<Kbd>().invoke_key(t);
             }
         });
-        // On-screen keyboard: every key becomes a real key event for the focused field
+        // Load saved language (default: English) & keyboard layouts + T9
+        {
+            let s = st.borrow();
+            let lang_code = s.store.data.prefs.get("lang").map(|x| x.as_str()).unwrap_or("en");
+            let kbd = ui.global::<Kbd>();
+            let has_custom = s.store.data.prefs.contains_key("kbd_en")
+                || s.store.data.prefs.contains_key("kbd_ru")
+                || s.store.data.prefs.contains_key("kbd_zh");
+            let en_on = if has_custom {
+                s.store.data.prefs.get("kbd_en").map(|v| v == "1").unwrap_or(false)
+            } else {
+                matches!(lang_code, "en" | "ru")
+            };
+            let ru_on = if has_custom {
+                s.store.data.prefs.get("kbd_ru").map(|v| v == "1").unwrap_or(false)
+            } else {
+                lang_code == "ru"
+            };
+            let zh_on = if has_custom {
+                s.store.data.prefs.get("kbd_zh").map(|v| v == "1").unwrap_or(false)
+            } else {
+                lang_code == "zh"
+            };
+            kbd.set_en_on(en_on || (!ru_on && !zh_on));
+            kbd.set_ru_on(ru_on);
+            kbd.set_zh_on(zh_on);
+            let active_layout = s.store.data.prefs.get("kbd_layout").map(|v| v.as_str()).unwrap_or("en");
+            kbd.set_layout(active_layout.into());
+            kbd.set_t9_on(s.store.data.prefs.get("kbd_t9").map(|v| v != "0").unwrap_or(true));
+            ui.global::<Sys>().set_show_battery_pct(s.store.data.prefs.get("bat_pct").map(|v| v == "1").unwrap_or(false));
+        }
+
+        // Language switcher (persisted once changed!)
+        ui.global::<I18n>().on_set_lang(with!(ui, st, |ui, s, code| {
+            let lc = code.as_str();
+            s.store.data.prefs.insert("lang".into(), lc.into());
+            let kbd = ui.global::<Kbd>();
+            if lc == "ru" {
+                kbd.set_ru_on(true);
+                kbd.set_layout("ru".into());
+                s.store.data.prefs.insert("kbd_ru".into(), "1".into());
+            } else if lc == "zh" {
+                kbd.set_zh_on(true);
+                kbd.set_layout("zh".into());
+                s.store.data.prefs.insert("kbd_zh".into(), "1".into());
+            } else {
+                kbd.set_en_on(true);
+                kbd.set_layout("en".into());
+                s.store.data.prefs.insert("kbd_en".into(), "1".into());
+            }
+            s.store.data.prefs.insert("kbd_layout".into(), lc.into());
+            s.store.save();
+            crate::kbd_t9::reset();
+            kbd.set_composing("".into());
+            kbd.set_suggestions(model(Vec::<SharedString>::new()));
+            push_toggles(&ui, &s);
+            push_apps(&ui, &s);
+        }));
+
+        // Selectable keyboard layouts (enable/disable EN, RU, ZH independently)
+        ui.global::<Kbd>().on_set_layout_enabled(with!(ui, st, |ui, s, code, on| {
+            let kbd = ui.global::<Kbd>();
+            let mut en = kbd.get_en_on();
+            let mut ru = kbd.get_ru_on();
+            let mut zh = kbd.get_zh_on();
+            match code.as_str() {
+                "en" => en = on,
+                "ru" => ru = on,
+                "zh" => zh = on,
+                _ => {}
+            }
+            // Keep at least one layout enabled
+            if !en && !ru && !zh {
+                match code.as_str() {
+                    "en" => en = true,
+                    "ru" => ru = true,
+                    _ => zh = true,
+                }
+            }
+            kbd.set_en_on(en);
+            kbd.set_ru_on(ru);
+            kbd.set_zh_on(zh);
+            s.store.data.prefs.insert("kbd_en".into(), if en { "1" } else { "0" }.into());
+            s.store.data.prefs.insert("kbd_ru".into(), if ru { "1" } else { "0" }.into());
+            s.store.data.prefs.insert("kbd_zh".into(), if zh { "1" } else { "0" }.into());
+            let cur = kbd.get_layout().to_string();
+            let cur_ok = (cur == "en" && en) || (cur == "ru" && ru) || (cur == "zh" && zh);
+            if !cur_ok {
+                let next = if en { "en" } else if ru { "ru" } else { "zh" };
+                kbd.set_layout(next.into());
+                s.store.data.prefs.insert("kbd_layout".into(), next.into());
+            }
+            s.store.save();
+        }));
+
+        // Cycle through ONLY the enabled keyboard layouts
+        ui.global::<Kbd>().on_next_layout(with!(ui, st, |ui, s| {
+            let kbd = ui.global::<Kbd>();
+            let mut avail = Vec::new();
+            if kbd.get_en_on() { avail.push("en"); }
+            if kbd.get_ru_on() { avail.push("ru"); }
+            if kbd.get_zh_on() { avail.push("zh"); }
+            if avail.is_empty() { avail.push("en"); }
+            let cur = kbd.get_layout().to_string();
+            let pos = avail.iter().position(|&x| x == cur).unwrap_or(0);
+            let next = avail[(pos + 1) % avail.len()];
+            kbd.set_layout(next.into());
+            crate::kbd_t9::reset();
+            kbd.set_composing("".into());
+            kbd.set_suggestions(model(Vec::<SharedString>::new()));
+            s.store.data.prefs.insert("kbd_layout".into(), next.into());
+            s.store.save();
+        }));
+
+        fn dispatch_kbd(ui: &AppWindow, t: SharedString) {
+            #[cfg(feature = "native")]
+            if crate::ctl_wl::key(ui, t.as_str()) {
+                return;
+            }
+            use slint::platform::WindowEvent;
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+        }
+
+        fn refresh_t9(ui: &AppWindow) {
+            let kbd = ui.global::<Kbd>();
+            let layout = kbd.get_layout().to_string();
+            kbd.set_composing(crate::kbd_t9::composing().into());
+            if kbd.get_t9_on() {
+                let suggs: Vec<SharedString> = crate::kbd_t9::suggest(&layout).into_iter().map(Into::into).collect();
+                kbd.set_suggestions(model(suggs));
+            } else {
+                kbd.set_suggestions(model(Vec::<SharedString>::new()));
+            }
+        }
+
+        // T9 / Chinese Pinyin suggestion tapped
+        let w_pick = ui.as_weak();
+        ui.global::<Kbd>().on_pick_suggestion(move |word| {
+            let Some(ui) = w_pick.upgrade() else { return };
+            let kbd = ui.global::<Kbd>();
+            let layout = kbd.get_layout().to_string();
+            let comp = crate::kbd_t9::composing();
+            if layout == "zh" {
+                dispatch_kbd(&ui, word);
+            } else {
+                let bs: SharedString = slint::platform::Key::Backspace.into();
+                for _ in 0..comp.chars().count() {
+                    dispatch_kbd(&ui, bs.clone());
+                }
+                let out: SharedString = format!("{word} ").into();
+                dispatch_kbd(&ui, out);
+            }
+            crate::kbd_t9::reset();
+            refresh_t9(&ui);
+        });
+
+        // On-screen keyboard: every key becomes a real key event + T9 / Pinyin prediction
         let w = ui.as_weak();
         ui.global::<Kbd>().on_key(move |t| {
-            if let Some(ui) = w.upgrade() {
-                #[cfg(feature = "native")]
-                if crate::ctl_wl::key(&ui, t.as_str()) {
+            let Some(ui) = w.upgrade() else { return };
+            let kbd = ui.global::<Kbd>();
+            let layout = kbd.get_layout().to_string();
+            let bs: SharedString = slint::platform::Key::Backspace.into();
+            let ret: SharedString = slint::platform::Key::Return.into();
+
+            if layout == "zh" && kbd.get_t9_on() {
+                if t == bs {
+                    if !crate::kbd_t9::composing().is_empty() {
+                        crate::kbd_t9::pop_char();
+                        refresh_t9(&ui);
+                        return;
+                    }
+                } else if t.as_str() == " " {
+                    let comp = crate::kbd_t9::composing();
+                    if !comp.is_empty() {
+                        let pick = crate::kbd_t9::suggest("zh").into_iter().next().unwrap_or(comp);
+                        crate::kbd_t9::reset();
+                        refresh_t9(&ui);
+                        dispatch_kbd(&ui, pick.into());
+                        return;
+                    }
+                } else if t == ret {
+                    let comp = crate::kbd_t9::composing();
+                    if !comp.is_empty() {
+                        crate::kbd_t9::reset();
+                        refresh_t9(&ui);
+                        dispatch_kbd(&ui, comp.into());
+                        return;
+                    }
+                } else if t.chars().count() == 1 && t.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
+                    crate::kbd_t9::push_char(&t.to_lowercase());
+                    refresh_t9(&ui);
                     return;
+                } else {
+                    crate::kbd_t9::reset();
+                    refresh_t9(&ui);
                 }
-                use slint::platform::WindowEvent;
-                ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
-                ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+                dispatch_kbd(&ui, t);
+                return;
             }
+
+            if t == bs {
+                crate::kbd_t9::pop_char();
+            } else if t.chars().count() == 1 && t.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+                crate::kbd_t9::push_char(t.as_str());
+            } else {
+                crate::kbd_t9::reset();
+            }
+            refresh_t9(&ui);
+            dispatch_kbd(&ui, t);
         });
     }
     {
@@ -3127,6 +3499,8 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
     if live {
         #[cfg(feature = "native")]
         crate::ctl_wl::start(ui);
+        #[cfg(feature = "native")]
+        crate::ctl_cam::wire(ui);
         #[cfg(feature = "native")]
         {
             crate::ctl_store::load_prefs(&st.borrow().store.data.prefs);
@@ -3184,9 +3558,53 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
         // Battery Saver: one path for the tile and the Battery page, so both
         // always show the same state
         if id.as_str() == "rot" {
-            let on = !s.store.data.prefs.get("autorotate").map(|v| v == "1").unwrap_or(false);
             drop(s);
-            crate::ctl_rotate::set(&ui, on);
+            let next = !ui.global::<Sys>().get_auto_rotate();
+            crate::ctl_rotate::set(&ui, next);
+            toast(&ui, if next { "Auto-rotate ON" } else { "Auto-rotate OFF" });
+            return;
+        }
+        if id.as_str() == "dex" {
+            let g = ui.global::<Shell>();
+            let on = !g.get_dex_mode();
+            g.set_dex_mode(on);
+            g.set_dex_start_open(false);
+            g.set_controls_open(false);
+            push_toggles(&ui, &s);
+            return;
+        }
+        if id.as_str() == "float" {
+            let g = ui.global::<Shell>();
+            if g.get_app_open() {
+                drop(s);
+                g.invoke_detach_to_float();
+                g.set_controls_open(false);
+                return;
+            } else if g.get_float_open() {
+                drop(s);
+                g.invoke_dock_float();
+                g.set_controls_open(false);
+                return;
+            }
+            push_toggles(&ui, &s);
+            return;
+        }
+        if id.as_str() == "scale" {
+            let cur = ui.global::<Shell>().get_ui_scale().to_string();
+            let next = match cur.as_str() {
+                "2.5" => "3",
+                "3" | "3.0" => "3.5",
+                _ => "2.5",
+            };
+            drop(s);
+            ui.global::<Shell>().invoke_set_scale(next.into());
+            return;
+        }
+        if id.as_str() == "labels" {
+            let style = ui.global::<Style>();
+            let on = !style.get_labels();
+            style.set_labels(on);
+            push_toggles(&ui, &s);
             return;
         }
         if id.as_str() == "abright" {
@@ -3255,6 +3673,10 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
             s.store.data.style.theme_mode = if on { 0 } else { 1 };
             s.store.save();
             crate::ctl_style::apply_from(&ui, &s);
+            let scheme = if on { "prefer-dark" } else { "default" };
+            let _ = std::process::Command::new("gsettings")
+                .args(["set", "org.gnome.desktop.interface", "color-scheme", scheme])
+                .spawn();
         }
         if id.as_str() == "alarm" {
             drop(s);
@@ -3374,6 +3796,27 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
             return;
         }
         let Some((_, name, android, icon)) = catalog().into_iter().find(|(a, _, _, _)| a == id.as_str()) else { return };
+        // In DeX mode: open every app directly as a floating desktop window (multi-window!)
+        if ui.global::<Shell>().get_dex_mode() {
+            let g = ui.global::<Shell>();
+            g.set_edit_mode(false);
+            g.set_controls_open(false);
+            g.set_searching(false);
+            g.set_dex_start_open(false);
+            g.set_screen(ScreenId::Home);
+            let title = name.clone();
+            let was_recent = s.recents.iter().any(|r| r.id == id.as_str());
+            s.recents.retain(|r| r.id != id.as_str());
+            s.recents.insert(0, Recent { id: id.to_string(), name, android });
+            if id.as_str() == "settings" && !was_recent {
+                crate::ctl_settings::go(&ui, "");
+            }
+            push_recents(&ui, &s);
+            drop(s);
+            #[cfg(feature = "native")]
+            crate::ctl_wl::open_float(&ui, id.as_str(), &title, android);
+            return;
+        }
         // the app's own icon on its splash (Android: from the APK)
         match icon.as_deref().and_then(|p| Image::load_from_path(p).ok()) {
             Some(img) => {
@@ -3438,11 +3881,19 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
         }
         #[cfg(not(feature = "native"))]
         g.set_wl_app(false);
-        g.set_app_id(id);
+        g.set_app_id(id.clone());
         g.set_controls_open(false);
         g.set_searching(false);
         g.set_screen(ScreenId::Home);
         g.set_app_open(true);
+        #[cfg(feature = "native")]
+        if s.live {
+            if id.as_str() == "camera" {
+                crate::ctl_cam::start(&ui);
+            } else {
+                crate::ctl_cam::stop();
+            }
+        }
         push_recents(&ui, &s);
         // the open-app line on the home, after the opening animation
         slint::Timer::single_shot(std::time::Duration::from_millis(700), || {
@@ -3461,7 +3912,10 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
         }
         ui.global::<Shell>().set_app_open(false);
         #[cfg(feature = "native")]
-        crate::ctl_wl::hide(&ui);
+        {
+            crate::ctl_wl::hide(&ui);
+            crate::ctl_cam::stop();
+        }
         push_recents(&ui, &s);
     }));
     shell.on_rotate_screen({
@@ -3834,9 +4288,10 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
                 crate::ctl_store::remove_system(&ui, id.as_str());
             }
         } else if s.live && id.starts_with("linux.") {
+            // Remove the Linux app icon from the home screen cleanly (stays available in All Apps drawer)
             drop(s);
             #[cfg(feature = "native")]
-            crate::ctl_store::uninstall_linux(id.as_str());
+            crate::ctl_store::remove_system(&ui, id.as_str());
         } else if s.live {
             // the real removal runs in the background with its own feedback
             drop(s);
@@ -3868,6 +4323,13 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
                 }
                 std::thread::spawn(move || { sys::helper(&["power", how]); });
             }
+            "logout" => {
+                // Clean exit back to SDDM login screen (do NOT trigger hot-reload)
+                let _ = std::fs::remove_file("/tmp/cheip-reload");
+                #[cfg(feature = "native")]
+                crate::ctl_cam::stop();
+                std::process::exit(0);
+            }
             _ => on_key(crate::keys::Key::Power),
         }
     });
@@ -3881,6 +4343,91 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
         s.search = q.to_string();
         push_apps(&ui, &s);
     }));
+    shell.on_refresh_apps(with!(ui, st, |ui, s| {
+        let m = desktop_dirs_mtime();
+        let changed = APPS_MTIME.with(|prev| {
+            let mut prev = prev.borrow_mut();
+            if *prev != m {
+                *prev = m;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            push_apps(&ui, &s);
+        }
+    }));
+    let w_dopen = ui.as_weak();
+    shell.on_open_drawer_index(move |idx, x, y| {
+        let Some(ui) = w_dopen.upgrade() else { return };
+        let g = ui.global::<Shell>();
+        let list = g.get_drawer_apps();
+        if let Some(a) = list.row_data(idx as usize) {
+            if a.folder {
+                g.invoke_open_folder(a.id);
+            } else {
+                g.invoke_open_app(a.id, x, y, 52.0);
+            }
+        }
+    });
+    if let Ok(sc) = std::env::var("SLINT_SCALE_FACTOR") {
+        shell.set_ui_scale(sc.into());
+    }
+    let w_sc = ui.as_weak();
+    shell.on_set_scale(move |sc| {
+        let sc = sc.to_string();
+        if let Some(ui) = w_sc.upgrade() {
+            ui.global::<Shell>().set_ui_scale(sc.clone().into());
+            toast(&ui, &format!("Масштаб {sc}x…"));
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/alarm".into());
+        let env_path = format!("{home}/.config/cheip-session.env");
+        let content = format!(
+            "export CHEIP_RENDERER=gpu\nexport MALLOC_ARENA_MAX=2\nexport SLINT_SCALE_FACTOR={sc}\n"
+        );
+        let _ = std::fs::write(&env_path, content);
+        let _ = std::fs::write("/tmp/cheip-reload", "1");
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            std::process::exit(0);
+        });
+    });
+    let w_dex = ui.as_weak();
+    shell.on_toggle_dex_stream(move || {
+        let Some(ui) = w_dex.upgrade() else { return };
+        let g = ui.global::<Shell>();
+        let next = !g.get_dex_stream();
+        if next {
+            let _ = std::process::Command::new("sudo")
+                .args(["-n", "/usr/local/bin/cerro-dex-stream"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let ip = std::process::Command::new("sh")
+                .args(["-c", "ip -4 -o addr show wlp1s0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "100.67.172.13".to_string());
+            let url = format!("http://{ip}:8090");
+            g.set_dex_stream_url(url.clone().into());
+            g.set_dex_stream(true);
+            toast(&ui, &format!("DeX ПК: {url}"));
+        } else {
+            let _ = std::process::Command::new("sudo")
+                .args(["-n", "/usr/bin/pkill", "-x", "cerro-dex-stream"])
+                .status();
+            let _ = std::process::Command::new("sudo")
+                .args(["-n", "/usr/bin/pkill", "-x", "ffmpeg"])
+                .status();
+            g.set_dex_stream(false);
+            g.set_dex_stream_url("".into());
+            toast(&ui, "Трансляция на ПК остановлена");
+        }
+    });
     shell.on_refresh_mem(with!(ui, st, |ui, s| { crate::ctl_mem::refresh(&ui, &s); }));
     shell.on_close_recent(with!(ui, st, |ui, s, id| {
         if let Some(r) = s.recents.iter().find(|r| r.id == id.as_str()) {
@@ -4099,7 +4646,6 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
 
     // Camera: the sensors libcamera can drive (none on the Lumias in mainline)
     #[cfg(feature = "native")]
-    crate::ctl_camera::wire(ui, live);
     #[cfg(not(feature = "native"))]
     ui.global::<Cam>().set_available(false);
 
@@ -4237,10 +4783,10 @@ pub fn wire(ui: &AppWindow, store: Store, now: NaiveDateTime, live: bool) -> Sha
         if let Some(v) = s.store.data.prefs.get("hero_items") {
             sysg.set_hero_items(model(v.split(',').filter(|x| !x.is_empty()).map(SharedString::from).collect()));
         }
-        let rot = pf("autorotate").map(|v| v > 0.5).unwrap_or(false);
+        let rot = pf("autorotate").map(|v| v > 0.5).unwrap_or(true);
         sysg.set_auto_rotate(rot);
-        if rot && s.live {
-            crate::ctl_rotate::apply(ui, true);
+        if s.live {
+            crate::ctl_rotate::apply(ui, rot);
         }
         let ab = pf("autobright").map(|v| v > 0.5).unwrap_or(false);
         sysg.set_auto_bright(ab);

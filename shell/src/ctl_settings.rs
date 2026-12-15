@@ -143,7 +143,7 @@ fn bt_tap(ui: &AppWindow, mac: &str) {
 }
 
 /// Pagine disegnate a mano nello .slint
-const CUSTOM: [&str; 10] = ["wifi", "sound", "battery", "storage", "android", "update", "appinfo", "style", "display", "keyboard"];
+const CUSTOM: [&str; 11] = ["wifi", "sound", "battery", "storage", "android", "update", "appinfo", "style", "display", "keyboard", "lang"];
 
 fn row(kind: i32, key: &str, title: &str, sub: &str, glyph: SharedString, on: bool, value: f32) -> SRow {
     SRow { kind, key: key.into(), title: crate::i18n::tr(title).into(), subtitle: crate::i18n::tr(sub).into(), glyph, on, value }

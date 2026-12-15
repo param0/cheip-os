@@ -74,31 +74,143 @@ fn desktop_field(text: &str, key: &str) -> Option<String> {
 
 /// The command line from the desktop file, without the %f %U field codes
 pub fn command(id: &str) -> Option<Vec<String>> {
-    let c = by_id(id)?;
-    let text = std::fs::read_to_string(desktop_path(c)).ok()?;
+    let path = if let Some(c) = by_id(id) {
+        find_desktop_file(c.desktop)?
+    } else {
+        let stem = id.strip_prefix("linux.")?;
+        find_desktop_file(stem)?
+    };
+    let text = std::fs::read_to_string(path).ok()?;
     let exec = desktop_field(&text, "Exec")?;
-    let argv: Vec<String> = exec.split_whitespace().filter(|a| !a.starts_with('%')).map(|a| a.trim_matches('"').to_string()).collect();
+    let argv: Vec<String> = exec
+        .split_whitespace()
+        .filter(|a| !a.starts_with('%'))
+        .map(|a| a.trim_matches('"').to_string())
+        .collect();
     (!argv.is_empty()).then_some(argv)
 }
 
-/// The app's icon from the icon theme: the biggest PNG, else the SVG
-pub fn icon(c: &Curated) -> Option<PathBuf> {
-    let name = std::fs::read_to_string(desktop_path(c)).ok().and_then(|t| desktop_field(&t, "Icon")).unwrap_or_else(|| c.desktop.to_string());
-    if name.starts_with('/') {
-        return Some(PathBuf::from(name)).filter(|p| p.exists());
+fn desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share/applications"));
     }
-    for size in ["256x256", "128x128", "96x96", "64x64", "48x48"] {
-        let p = PathBuf::from(format!("/usr/share/icons/hicolor/{size}/apps/{name}.png"));
+    dirs.push(PathBuf::from("/usr/local/share/applications"));
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs
+}
+
+fn find_desktop_file(stem: &str) -> Option<PathBuf> {
+    let fname = format!("{stem}.desktop");
+    for d in desktop_dirs() {
+        let p = d.join(&fname);
         if p.exists() {
             return Some(p);
         }
     }
-    let svg = PathBuf::from(format!("/usr/share/icons/hicolor/scalable/apps/{name}.svg"));
-    if svg.exists() {
-        return Some(svg);
+    None
+}
+
+fn resolve_icon(name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
     }
-    let pix = PathBuf::from(format!("/usr/share/pixmaps/{name}.png"));
-    pix.exists().then_some(pix)
+    if name.starts_with('/') {
+        let p = PathBuf::from(name);
+        return p.exists().then_some(p);
+    }
+    for theme in ["hicolor", "Adwaita", "Papirus", "breeze"] {
+        for size in ["256x256", "128x128", "96x96", "64x64", "48x48"] {
+            let p = PathBuf::from(format!("/usr/share/icons/{theme}/{size}/apps/{name}.png"));
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        for sub in ["apps", "categories", "devices", "places"] {
+            let svg = PathBuf::from(format!("/usr/share/icons/{theme}/scalable/{sub}/{name}.svg"));
+            if svg.exists() {
+                return Some(svg);
+            }
+        }
+    }
+    for ext in ["png", "svg"] {
+        let pix = PathBuf::from(format!("/usr/share/pixmaps/{name}.{ext}"));
+        if pix.exists() {
+            return Some(pix);
+        }
+    }
+    None
+}
+
+/// The app's icon from the icon theme: the biggest PNG, else the SVG
+pub fn icon(c: &Curated) -> Option<PathBuf> {
+    let path = find_desktop_file(c.desktop).unwrap_or_else(|| desktop_path(c));
+    let name = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| desktop_field(&t, "Icon"))
+        .unwrap_or_else(|| c.desktop.to_string());
+    resolve_icon(&name)
+}
+
+struct DiscoveredApp {
+    shell_id: String,
+    desktop_id: String,
+    name: String,
+    wm_class: Option<String>,
+    icon: Option<PathBuf>,
+}
+
+fn discover_all_apps() -> Vec<DiscoveredApp> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in desktop_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if !seen.insert(stem.to_string()) {
+                continue;
+            }
+            if stem == "cheip-shell" || stem.starts_with("userapp-") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if desktop_field(&text, "Type").as_deref() != Some("Application") {
+                continue;
+            }
+            if desktop_field(&text, "NoDisplay").as_deref() == Some("true")
+                || desktop_field(&text, "Hidden").as_deref() == Some("true")
+                || desktop_field(&text, "Terminal").as_deref() == Some("true")
+            {
+                continue;
+            }
+            if desktop_field(&text, "Exec").is_none() {
+                continue;
+            }
+            let name = desktop_field(&text, "Name[ru]")
+                .or_else(|| desktop_field(&text, "Name"))
+                .unwrap_or_else(|| stem.to_string());
+            let icon_name = desktop_field(&text, "Icon").unwrap_or_else(|| stem.to_string());
+            let wm_class = desktop_field(&text, "StartupWMClass");
+            let sid = CURATED
+                .iter()
+                .find(|c| c.desktop == stem)
+                .map(|c| shell_id(c.pkg))
+                .unwrap_or_else(|| format!("linux.{stem}"));
+            out.push(DiscoveredApp {
+                shell_id: sid,
+                desktop_id: stem.to_string(),
+                name,
+                wm_class,
+                icon: resolve_icon(&icon_name),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
 }
 
 /// Installed Linux apps: (package, name), for Settings > Storage
@@ -108,11 +220,24 @@ pub fn installed_pkgs() -> Vec<(String, String)> {
 
 /// Installed Linux apps for the home: (shell id, name, icon)
 pub fn installed_apps() -> Vec<(String, String, Option<PathBuf>)> {
-    CURATED.iter().filter(|c| installed(c)).map(|c| (shell_id(c.pkg), c.name.to_string(), icon(c))).collect()
+    discover_all_apps()
+        .into_iter()
+        .map(|a| (a.shell_id, a.name, a.icon))
+        .collect()
 }
 
 /// The Wayland app_id belongs to this Linux app
 pub fn matches_app_id(app_id_lower: &str) -> Option<String> {
+    for a in discover_all_apps() {
+        if app_id_lower == a.desktop_id.to_lowercase() {
+            return Some(a.shell_id);
+        }
+        if let Some(ref wm) = a.wm_class {
+            if app_id_lower == wm.to_lowercase() {
+                return Some(a.shell_id);
+            }
+        }
+    }
     CURATED
         .iter()
         .find(|c| installed(c) && (app_id_lower == c.desktop.to_lowercase() || app_id_lower.contains(&c.pkg.replace("gnome-", ""))))

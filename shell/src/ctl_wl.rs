@@ -4,14 +4,15 @@
 //! Waydroid comes in the same way next.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 use crate::wl::{self, LayerContent, ToUi, ToWl};
 use std::sync::Mutex;
-use crate::{AppWindow, Shell, WlLayer};
+use crate::{AppWindow, FloatWin, Shell, WlLayer};
 
 /// App id in the shell -> program and the Wayland app_id it shows up with
 const APPS: &[(&str, &[&str], &str)] = &[
@@ -51,6 +52,10 @@ struct Wl {
     windows: HashMap<String, u32>,
     /// launched, window not there yet
     pending: Option<String>,
+    /// launched directly into floating DeX windows, waiting for their Wayland surface
+    pending_floats: HashSet<String>,
+    /// child window id -> (shell app id, parent launcher window id) e.g. Minecraft -> PrismLauncher
+    child_parent: HashMap<u32, (String, Option<u32>)>,
     shown: Option<u32>,
     android_shown: bool,
 }
@@ -58,6 +63,152 @@ struct Wl {
 thread_local! {
     static WL: RefCell<Wl> = RefCell::new(Wl::default());
     static SCENE: RefCell<Scene> = RefCell::new(Scene::default());
+    static FLOAT_MODEL: RefCell<Option<Rc<VecModel<FloatWin>>>> = const { RefCell::new(None) };
+}
+
+fn float_model(ui: &AppWindow) -> Rc<VecModel<FloatWin>> {
+    FLOAT_MODEL.with(|fm| {
+        let mut guard = fm.borrow_mut();
+        if let Some(m) = guard.as_ref() {
+            return m.clone();
+        }
+        let m = Rc::new(VecModel::<FloatWin>::default());
+        ui.global::<Shell>().set_float_wins(ModelRc::from(m.clone()));
+        *guard = Some(m.clone());
+        m
+    })
+}
+
+fn float_virtual_size(ui: &AppWindow, w: f32, h: f32) -> (f32, f32) {
+    let bw = w.max(120.0);
+    let bh = (h - 34.0).max(120.0);
+    let scale = if ui.global::<Shell>().get_dex_mode() { 1.35 } else { 1.2 };
+    let mut vw = bw * scale;
+    let mut vh = bh * scale;
+    // Cap virtual size at 640pt (1920px at 3x) so Qt6/PrismLauncher never OOMs on huge SHM buffers!
+    let cap = 640.0f32;
+    if vw > cap || vh > cap {
+        let k = cap / vw.max(vh);
+        vw *= k;
+        vh *= k;
+    }
+    (vw.max(240.0), vh.max(200.0))
+}
+
+fn send_float_size(ui: &AppWindow, wl_id: u32, w: f32, h: f32) {
+    let (vw, vh) = float_virtual_size(ui, w, h);
+    send(ToWl::FloatSet {
+        id: wl_id,
+        w: vw.round() as i32,
+        h: vh.round() as i32,
+    });
+}
+
+fn sync_float_open(ui: &AppWindow, m: &VecModel<FloatWin>) {
+    let any_visible = (0..m.row_count()).any(|i| m.row_data(i).map(|r| !r.minimized).unwrap_or(false));
+    ui.global::<Shell>().set_float_open(any_visible);
+}
+
+fn focus_float_idx(m: &VecModel<FloatWin>, idx: usize) {
+    let n = m.row_count();
+    if idx >= n || n <= 1 || idx == n - 1 {
+        return;
+    }
+    if let Some(row) = m.row_data(idx) {
+        m.remove(idx);
+        m.push(row);
+    }
+}
+
+/// Open an app directly as a floating desktop window (used in DeX mode and multi-window!)
+pub fn open_float(ui: &AppWindow, app: &str, title: &str, android: bool) {
+    let m = float_model(ui);
+    // If already open in a floating window, restore & bring to front
+    for i in 0..m.row_count() {
+        if let Some(mut row) = m.row_data(i) {
+            if row.id.as_str() == app {
+                row.minimized = false;
+                m.set_row_data(i, row.clone());
+                focus_float_idx(&m, i);
+                if row.wl_app && row.wl_id > 0 {
+                    send_float_size(ui, row.wl_id as u32, row.w, row.h);
+                }
+                sync_float_open(ui, &m);
+                return;
+            }
+        }
+    }
+    if app == "browser" {
+        crate::ctl_browser::connect();
+        crate::ctl_browser::wake();
+    }
+    let linux = if app.starts_with("linux.") { crate::linux_apps::command(app) } else { None };
+    let prog = if android && android_ready() { Some("waydroid") } else if linux.is_some() { Some("") } else { program(app) };
+    let is_wl = prog.is_some();
+
+    let sf = ui.window().scale_factor().max(1.0);
+    let phys = ui.window().size();
+    let deg = crate::ctl_rotate::current_deg();
+    let (sw, sh) = if deg == 90 || deg == 270 {
+        (phys.height as f32 / sf, phys.width as f32 / sf)
+    } else {
+        (phys.width as f32 / sf, phys.height as f32 / sf)
+    };
+    let idx = m.row_count() as f32;
+    let (w, h, x, y) = if sw > sh {
+        let ww = (sw * 0.60).clamp(300.0, 480.0);
+        let hh = (sh - 86.0).clamp(220.0, 320.0);
+        let xx = (18.0 + (idx % 4.0) * 34.0).min((sw - ww - 8.0).max(4.0));
+        let yy = (26.0 + (idx % 4.0) * 18.0).min((sh - hh - 54.0).max(24.0));
+        (ww, hh, xx, yy)
+    } else {
+        let ww = (sw - 24.0).clamp(260.0, 340.0);
+        let hh = (sh * 0.54).clamp(300.0, 460.0);
+        let xx = (12.0 + (idx % 4.0) * 14.0).min((sw - ww - 4.0).max(4.0));
+        let yy = (44.0 + (idx % 4.0) * 26.0).min((sh - hh - 56.0).max(32.0));
+        (ww, hh, xx, yy)
+    };
+
+    let (existing_id, socket) = WL.with(|wl| {
+        let wl = wl.borrow();
+        (wl.windows.get(app).copied(), wl.handle.as_ref().map(|h| h.socket.clone()))
+    });
+
+    let mut wl_id: i32 = 0;
+    if is_wl {
+        pause_app(app, false);
+        if let Some(id) = existing_id {
+            wl_id = id as i32;
+            send_float_size(ui, id, w, h);
+        } else if let Some(socket) = socket {
+            WL.with(|wl| {
+                wl.borrow_mut().pending_floats.insert(app.to_string());
+            });
+            if android {
+                android_launch(socket, app.to_string());
+            } else if let Some(argv) = &linux {
+                spawn_app(app, &argv[0], &argv[1..], &socket);
+            } else if let Some(p) = prog {
+                spawn_app(app, p, &[], &socket);
+            }
+        }
+    }
+
+    m.push(FloatWin {
+        id: app.into(),
+        title: title.into(),
+        wl_app: is_wl,
+        wl_id,
+        has_frame: false,
+        frame: Image::default(),
+        x,
+        y,
+        w,
+        h,
+        minimized: false,
+        maximized: false,
+    });
+    sync_float_open(ui, &m);
 }
 
 /// Layers on screen (by surface) and textures waiting to be freed
@@ -313,7 +464,21 @@ pub fn start(ui: &AppWindow) {
         });
     });
     match &h {
-        Some(h) => eprintln!("wayland: apps connect to {}", h.socket),
+        Some(h) => {
+            eprintln!("wayland: apps connect to {}", h.socket);
+            let sock = h.socket.clone();
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY={} XDG_CURRENT_DESKTOP=cheip 2>/dev/null; \
+                         systemctl --user reset-failed xdg-desktop-portal-gtk xdg-desktop-portal 2>/dev/null; \
+                         systemctl --user restart xdg-desktop-portal-gtk xdg-desktop-portal 2>/dev/null",
+                        sock
+                    ))
+                    .status();
+            });
+        }
         None => eprintln!("wayland: compositor not started"),
     }
     // GPU import of app pictures (dmabuf zero copy, kept textures for shared
@@ -354,14 +519,14 @@ pub fn start(ui: &AppWindow) {
     g.on_wl_touch(|kind, slot, x, y| {
         if kind == 2 {
             LAST_TAP.with(|t| t.set(Some(std::time::Instant::now())));
-            // a field that already had the focus before the tap (a terminal
-            // like Console: its text input is on from the start): the tap
-            // opens the keyboard (05/12)
+            // Only auto-open keyboard on tap for terminals, or when tapping the bottom
+            // input bar area (y > 500) in chat apps like Telegram that keep text-input
+            // permanently active even while scrolling or tapping photos
             let term = crate::controller::ui_handle().map(|ui| {
                 let id = ui.global::<Shell>().get_app_id().to_lowercase();
                 ["console", "kgx", "terminal", "term"].iter().any(|t| id.contains(t))
             }).unwrap_or(false);
-            if KB_WANT.with(|k| k.get()) || term {
+            if term || (KB_WANT.with(|k| k.get()) && y > 500.0) {
                 if let Some(ui) = crate::controller::ui_handle() {
                     let g = ui.global::<Shell>();
                     if g.get_wl_app() && g.get_app_open() && !g.get_wl_kb() {
@@ -386,12 +551,243 @@ pub fn start(ui: &AppWindow) {
         send_shown(|id| ToWl::Touch { id, kind: kind as u8, slot, x: x as f64, y: y as f64 });
     });
     g.on_wl_back(|| {
-        // Android: its own back key; a browser: Alt+Left
+        // Android: KEY_BACK (158); Browser / Nautilus: Alt+Left; Telegram / other Linux apps: Escape (1)
         let android = WL.with(|w| w.borrow().android_shown);
-        send_shown(|_| if android { ToWl::Key(158) } else { ToWl::Chord(vec![56], 105) });
+        let alt_left = crate::controller::ui_handle().map(|ui| {
+            let id = ui.global::<Shell>().get_app_id().to_lowercase();
+            id == "browser" || id.contains("firefox") || id.contains("nautilus") || id.contains("chromium")
+        }).unwrap_or(false);
+        send_shown(|_| if android {
+            ToWl::Key(158)
+        } else if alt_left {
+            ToWl::Chord(vec![56], 105)
+        } else {
+            ToWl::Key(1)
+        });
     });
     g.on_wl_size(|w, h| {
         send(ToWl::Size { w: w.round() as i32, h: h.round() as i32 });
+    });
+    // Initialize empty floating windows model
+    let _ = float_model(ui);
+
+    let w_move = ui.as_weak();
+    g.on_float_win_move(move |idx, nx, ny| {
+        let Some(ui) = w_move.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(mut row) = m.row_data(i) {
+            row.x = nx;
+            row.y = ny;
+            m.set_row_data(i, row);
+        }
+    });
+    let w_res = ui.as_weak();
+    let last_cfg = std::rc::Rc::new(std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+    g.on_float_win_resize(move |idx, nx, ny, nw, nh| {
+        let Some(ui) = w_res.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(mut row) = m.row_data(i) {
+            row.x = nx;
+            row.y = ny;
+            row.w = nw;
+            row.h = nh;
+            let wl_id = row.wl_id;
+            let is_wl = row.wl_app;
+            m.set_row_data(i, row);
+            if is_wl && wl_id > 0 && last_cfg.get().elapsed() >= std::time::Duration::from_millis(90) {
+                last_cfg.set(std::time::Instant::now());
+                send_float_size(&ui, wl_id as u32, nw, nh);
+            }
+        }
+    });
+    let w_commit = ui.as_weak();
+    g.on_float_win_commit_size(move |idx| {
+        let Some(ui) = w_commit.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(row) = m.row_data(i) {
+            if row.wl_app && row.wl_id > 0 {
+                send_float_size(&ui, row.wl_id as u32, row.w, row.h);
+            }
+        }
+    });
+    let w_focus = ui.as_weak();
+    g.on_float_win_focus(move |idx| {
+        let Some(ui) = w_focus.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(mut row) = m.row_data(i) {
+            row.minimized = false;
+            m.set_row_data(i, row);
+            focus_float_idx(&m, i);
+            sync_float_open(&ui, &m);
+        }
+    });
+    let w_min = ui.as_weak();
+    g.on_float_win_toggle_min(move |idx| {
+        let Some(ui) = w_min.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(mut row) = m.row_data(i) {
+            row.minimized = !row.minimized;
+            m.set_row_data(i, row.clone());
+            if !row.minimized {
+                focus_float_idx(&m, i);
+            }
+            sync_float_open(&ui, &m);
+        }
+    });
+    let w_max = ui.as_weak();
+    g.on_float_win_toggle_max(move |idx| {
+        let Some(ui) = w_max.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(mut row) = m.row_data(i) {
+            row.maximized = !row.maximized;
+            let sf = ui.window().scale_factor().max(1.0);
+            let phys = ui.window().size();
+            let deg = crate::ctl_rotate::current_deg();
+            let (sw, sh) = if deg == 90 || deg == 270 {
+                (phys.height as f32 / sf, phys.width as f32 / sf)
+            } else {
+                (phys.width as f32 / sf, phys.height as f32 / sf)
+            };
+            let bottom_h = if ui.global::<Shell>().get_dex_mode() { 48.0 } else { 24.0 };
+            let (tw, th) = if row.maximized {
+                (sw, (sh - 28.0 - bottom_h - 34.0).max(160.0))
+            } else {
+                (row.w, (row.h - 34.0).max(120.0))
+            };
+            let wl_id = row.wl_id;
+            let is_wl = row.wl_app;
+            m.set_row_data(i, row);
+            if is_wl && wl_id > 0 {
+                let (vw, vh) = float_virtual_size(&ui, tw, th + 34.0);
+                send(ToWl::FloatSet {
+                    id: wl_id as u32,
+                    w: vw.round() as i32,
+                    h: vh.round() as i32,
+                });
+            }
+        }
+    });
+    let w_touch = ui.as_weak();
+    g.on_float_win_touch(move |idx, kind, slot, x, y| {
+        let Some(ui) = w_touch.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(row) = m.row_data(i) {
+            if row.wl_app && row.wl_id > 0 {
+                if kind == 0 {
+                    focus_float_idx(&m, i);
+                }
+                let sf = ui.window().scale_factor().max(1.0);
+                let phys = ui.window().size();
+                let deg = crate::ctl_rotate::current_deg();
+                let (sw, sh) = if deg == 90 || deg == 270 {
+                    (phys.height as f32 / sf, phys.width as f32 / sf)
+                } else {
+                    (phys.width as f32 / sf, phys.height as f32 / sf)
+                };
+                let bottom_h = if ui.global::<Shell>().get_dex_mode() { 48.0 } else { 24.0 };
+                let (cur_w, cur_h) = if row.maximized {
+                    (sw, (sh - 28.0 - bottom_h).max(194.0))
+                } else {
+                    (row.w.max(120.0), row.h.max(154.0))
+                };
+                let (vw, vh) = float_virtual_size(&ui, cur_w, cur_h);
+                let sx = (vw / cur_w) as f64;
+                let sy = (vh / (cur_h - 34.0).max(120.0)) as f64;
+                send(ToWl::Touch { id: row.wl_id as u32, kind: kind as u8, slot, x: x as f64 * sx, y: y as f64 * sy });
+            }
+        }
+    });
+    let w_dock_i = ui.as_weak();
+    g.on_float_win_dock(move |idx| {
+        let Some(ui) = w_dock_i.upgrade() else { return };
+        let g = ui.global::<Shell>();
+        let m = float_model(&ui);
+        let i = idx as usize;
+        let Some(row) = m.row_data(i) else { return };
+        let app = row.id.to_string();
+        let is_wl = row.wl_app;
+        let wl_id = if row.wl_id > 0 { Some(row.wl_id as u32) } else { WL.with(|w| w.borrow().windows.get(&app).copied()) };
+        m.remove(i);
+        sync_float_open(&ui, &m);
+        if let Some(fid) = wl_id {
+            send(ToWl::FloatRemove(fid));
+            if is_wl {
+                WL.with(|w| w.borrow_mut().shown = Some(fid));
+                send(ToWl::Show(Some(fid)));
+            }
+        }
+        g.set_app_id(app.into());
+        g.set_wl_app(is_wl);
+        g.set_wl_has_frame(false);
+        g.set_app_open(true);
+    });
+    let w_close_i = ui.as_weak();
+    g.on_float_win_close(move |idx| {
+        let Some(ui) = w_close_i.upgrade() else { return };
+        let m = float_model(&ui);
+        let i = idx as usize;
+        if let Some(row) = m.row_data(i) {
+            if row.wl_id > 0 {
+                send(ToWl::FloatRemove(row.wl_id as u32));
+            }
+            m.remove(i);
+            sync_float_open(&ui, &m);
+        }
+    });
+    let weak_detach = ui.as_weak();
+    g.on_detach_to_float(move || {
+        let Some(ui) = weak_detach.upgrade() else { return };
+        let g = ui.global::<Shell>();
+        if !g.get_app_open() {
+            return;
+        }
+        let app = g.get_app_id().to_string();
+        let is_wl = g.get_wl_app();
+        let moved_id = WL.with(|w| {
+            let mut w = w.borrow_mut();
+            w.shown.take().or_else(|| w.windows.get(&app).copied())
+        });
+        if is_wl {
+            send(ToWl::Show(None));
+        }
+        g.set_wl_has_frame(false);
+        g.set_wl_app(false);
+        g.set_app_open(false);
+        let title = crate::controller::catalog()
+            .into_iter()
+            .find(|(a, _, _, _)| a == &app)
+            .map(|(_, n, _, _)| n)
+            .unwrap_or_else(|| app.clone());
+        open_float(&ui, &app, &title, false);
+        if let Some(fid) = moved_id {
+            let m = float_model(&ui);
+            for i in 0..m.row_count() {
+                if let Some(mut row) = m.row_data(i) {
+                    if row.id.as_str() == app {
+                        row.wl_id = fid as i32;
+                        let (w, h) = (row.w.round() as i32, (row.h - 34.0).max(120.0).round() as i32);
+                        m.set_row_data(i, row);
+                        send(ToWl::FloatSet { id: fid, w, h });
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let weak_dock = ui.as_weak();
+    g.on_dock_float(move || {
+        let Some(ui) = weak_dock.upgrade() else { return };
+        let m = float_model(&ui);
+        if m.row_count() > 0 {
+            ui.global::<Shell>().invoke_float_win_dock((m.row_count() - 1) as i32);
+        }
     });
 }
 
@@ -415,6 +811,7 @@ fn on_event(ui: &AppWindow, ev: ToUi) {
     match ev {
         ToUi::Opened { id, app_id, .. } => {
             let mut show = false;
+            let mut bound_app: Option<String> = None;
             WL.with(|w| {
                 let mut w = w.borrow_mut();
                 // which shell app this window belongs to
@@ -429,7 +826,14 @@ fn on_event(ui: &AppWindow, ev: ToUi) {
                     // in the background is the browser, not the app being
                     // opened (0.5.6: K-9 Mail showed the browser)
                     .or_else(|| if lower.is_empty() { PRELOAD.lock().ok().and_then(|mut p| p.take()).map(|a| a.to_string()) } else { None })
-                    .or_else(|| w.pending.clone().filter(|p| lower.is_empty() || !p.contains('.') || lower.contains(&p.to_lowercase())));
+                    .or_else(|| w.pending.clone().filter(|p| lower.is_empty() || !p.contains('.') || lower.contains(&p.to_lowercase())))
+                    .or_else(|| {
+                        if w.pending_floats.len() == 1 {
+                            w.pending_floats.iter().next().cloned()
+                        } else {
+                            w.pending_floats.iter().find(|p| lower.contains(&p.to_lowercase())).cloned()
+                        }
+                    });
                 if let Some(app) = app {
                     if !w.windows.contains_key(&app) {
                         w.windows.insert(app.clone(), id);
@@ -438,15 +842,44 @@ fn on_event(ui: &AppWindow, ev: ToUi) {
                         w.pending = None;
                         WAITING.set(None);
                     }
+                    w.pending_floats.remove(&app);
+                    bound_app = Some(app.clone());
                     if g.get_app_open() && g.get_app_id().as_str() == app {
                         w.shown = Some(id);
                         show = true;
                     }
+                } else if g.get_app_open() && g.get_wl_app() {
+                    // Unmatched child app window spawned by an already-open launcher
+                    // (e.g. Minecraft Java/GLFW spawned by PrismLauncher, or a Steam game):
+                    // bind it to the launcher's shell app id so going Home & returning via Recents
+                    // brings you right back into the running game!
+                    let cur_app = g.get_app_id().to_string();
+                    let prev = w.windows.insert(cur_app.clone(), id);
+                    w.child_parent.insert(id, (cur_app, prev));
+                    w.shown = Some(id);
+                    show = true;
                 }
             });
-            if show {
+            // If this app was opened directly as a floating window (DeX), bind its wl_id now!
+            let mut bound_float = false;
+            if let Some(ref app) = bound_app {
+                let m = float_model(ui);
+                for i in 0..m.row_count() {
+                    if let Some(mut row) = m.row_data(i) {
+                        if row.id.as_str() == app && row.wl_app && row.wl_id == 0 {
+                            row.wl_id = id as i32;
+                            let (fw, fh) = (row.w, row.h);
+                            m.set_row_data(i, row);
+                            send_float_size(ui, id, fw, fh);
+                            bound_float = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if show && !bound_float {
                 send(ToWl::Show(Some(id)));
-            } else if WL.with(|w| w.borrow().windows.get("browser") == Some(&id)) {
+            } else if !bound_float && WL.with(|w| w.borrow().windows.get("browser") == Some(&id)) {
                 // the browser in standby: paused once its window is up
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_secs(4));
@@ -601,12 +1034,25 @@ fn on_event(ui: &AppWindow, ev: ToUi) {
         ToUi::Frame { id, buf } => {
             let shown = WL.with(|x| x.borrow().shown);
             let visible = shown == Some(id) && g.get_app_open();
+            let img = Image::from_rgba8_premultiplied(buf);
             if visible {
-                g.set_wl_frame(Image::from_rgba8_premultiplied(buf));
+                g.set_wl_frame(img.clone());
                 g.set_wl_scene(false);
                 g.set_wl_has_frame(true);
             }
-            frame_taken(visible);
+            let m = float_model(ui);
+            for i in 0..m.row_count() {
+                if let Some(mut row) = m.row_data(i) {
+                    if row.wl_app && row.wl_id == id as i32 {
+                        row.frame = img.clone();
+                        row.has_frame = true;
+                        m.set_row_data(i, row);
+                    }
+                }
+            }
+            if visible {
+                frame_taken(true);
+            }
         }
         ToUi::Dma { id, w, h, fourcc, modifier, fd, offset, stride, token } => {
             let shown = WL.with(|x| x.borrow().shown);
@@ -639,15 +1085,52 @@ fn on_event(ui: &AppWindow, ev: ToUi) {
             WL.with(|w| {
                 let mut w = w.borrow_mut();
                 w.windows.retain(|_, v| *v != id);
+                if let Some((parent_app, Some(parent_id))) = w.child_parent.remove(&id) {
+                    w.windows.insert(parent_app, parent_id);
+                }
                 if w.shown == Some(id) {
                     w.shown = None;
                     was_shown = true;
                 }
             });
+            let m = float_model(ui);
+            let mut i = 0;
+            let mut removed_float = false;
+            while i < m.row_count() {
+                if let Some(row) = m.row_data(i) {
+                    if row.wl_id == id as i32 {
+                        m.remove(i);
+                        removed_float = true;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if removed_float {
+                send(ToWl::FloatRemove(id));
+                sync_float_open(ui, &m);
+            }
             if was_shown {
-                g.set_wl_has_frame(false);
-                if g.get_app_open() {
-                    g.invoke_close_app();
+                let fallback = if g.get_app_open() {
+                    let app = g.get_app_id().to_string();
+                    WL.with(|w| {
+                        let mut w = w.borrow_mut();
+                        let prev = w.windows.get(&app).copied();
+                        if let Some(pid) = prev {
+                            w.shown = Some(pid);
+                        }
+                        prev
+                    })
+                } else {
+                    None
+                };
+                if let Some(pid) = fallback {
+                    send(ToWl::Show(Some(pid)));
+                } else {
+                    g.set_wl_has_frame(false);
+                    if g.get_app_open() {
+                        g.invoke_close_app();
+                    }
                 }
             }
         }
@@ -1424,7 +1907,7 @@ pub fn edit(ui: &AppWindow, k: &str) -> bool {
 /// Keyboard keys for the outside app; true if taken
 pub fn key(ui: &AppWindow, t: &str) -> bool {
     let g = ui.global::<Shell>();
-    if !(g.get_wl_app() && g.get_app_open() && g.get_wl_kb()) {
+    if !(((g.get_wl_app() && g.get_app_open()) || g.get_float_open()) && g.get_wl_kb()) {
         return false;
     }
     use slint::platform::Key;

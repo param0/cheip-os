@@ -78,8 +78,8 @@ export global Theme {
     in property <bool> lite: false;
     // No blurred shadows: femtovg blurs them in extra passes every frame, too slow on the Adreno 305
     in-out property <bool> flat: false;
-    // Lite (phone, software drawing): shorter animations, never none
-    out property <duration> slow: self.lite ? 240ms : 300ms;
-    out property <duration> fast: self.lite ? 120ms : 160ms;
-    out property <duration> spatial: self.lite ? 260ms : 340ms;
+    // Crisp 120 Hz Android 15 Material 3 Expressive motion timings
+    out property <duration> slow: self.lite ? 130ms : 165ms;
+    out property <duration> fast: self.lite ? 65ms : 85ms;
+    out property <duration> spatial: self.lite ? 150ms : 210ms;
 }

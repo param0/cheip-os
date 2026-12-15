@@ -113,9 +113,10 @@ impl Device {
         eff[0..2].copy_from_slice(&FF_RUMBLE.to_ne_bytes());
         eff[2..4].copy_from_slice(&(-1i16).to_ne_bytes());
         eff[10..12].copy_from_slice(&ms.to_ne_bytes()); // replay.length
-        // taps are short and soft (a light tick, like stock phones); longer
-        // buzzes (ring, alerts) at full strength
-        let mag: u16 = if ms <= 10 { 0xa000 } else { 0xffff };
+        // Refined flagship linear-motor haptic strength (gentle crisp ticks for UI, moderate for alerts)
+        let mag: u16 = if ms <= 25 { 0x3200 } else { 0x7000 };
+        let eff_ms: u16 = if ms <= 25 { ms.min(12) } else { ms };
+        eff[10..12].copy_from_slice(&eff_ms.to_ne_bytes()); // replay.length
         eff[16..18].copy_from_slice(&mag.to_ne_bytes()); // strong
         eff[18..20].copy_from_slice(&mag.to_ne_bytes()); // weak
         // EVIOCSFF

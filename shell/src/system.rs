@@ -664,7 +664,7 @@ pub fn has_light_sensor() -> bool {
 }
 
 pub fn has_accelerometer() -> bool {
-    iio_has("in_accel") || crate::sensorproxy::has("HasAccelerometer")
+    iio_has("in_accel") || crate::sensorproxy::has("HasAccelerometer") || std::path::Path::new("/usr/bin/monitor-sensor").exists()
 }
 
 /// A GNSS receiver the kernel exposes
@@ -735,11 +735,11 @@ pub fn run(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd).args(args).status().map(|s| s.success()).unwrap_or(false)
 }
 
-/// Azioni che richiedono root: passano dall'helper con regola doas
+/// Azioni che richiedono root: passano dall'helper con regola sudo
 pub fn helper(args: &[&str]) -> bool {
-    let mut full = vec!["/usr/libexec/cheip/cheip-helper"];
+    let mut full = vec!["-n", "/usr/libexec/cheip/cheip-helper"];
     full.extend_from_slice(args);
-    run("doas", &full)
+    run("sudo", &full)
 }
 
 /// A marker file of Cheip OS in /var/lib/cheip, set or cleared. The shell
@@ -809,9 +809,9 @@ pub fn has_windows_boot() -> bool {
 
 /// The helper's output (Android queries): None when it failed
 pub fn helper_out(args: &[&str]) -> Option<String> {
-    let mut full = vec!["/usr/libexec/cheip/cheip-helper"];
+    let mut full = vec!["-n", "/usr/libexec/cheip/cheip-helper"];
     full.extend_from_slice(args);
-    let o = Command::new("doas").args(&full).output().ok()?;
+    let o = Command::new("sudo").args(&full).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -1379,8 +1379,19 @@ pub fn wifi_connect(ssid: &str, password: &str) -> Result<(), String> {
 
 // ---------- Audio ----------
 
-/// Volume ALSA 0..1 (la shell gira fuori dalla sessione utente, niente PipeWire)
+/// Volume PipeWire (wpctl) o ALSA 0..1
 pub fn volume() -> Option<f32> {
+    if let Ok(out) = Command::new("wpctl").args(["get-volume", "@DEFAULT_AUDIO_SINK@"]).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if s.contains("[MUTED]") {
+                return Some(0.0);
+            }
+            if let Some(v) = s.split_whitespace().nth(1).and_then(|w| w.parse::<f32>().ok()) {
+                return Some(v.clamp(0.0, 1.0));
+            }
+        }
+    }
     let ctl = mixer_control()?;
     if ctl.starts_with("RX4 Digital") || ctl.starts_with("RX3 Digital") {
         // Codec digital gain (WCD9306/9302): read in dB from RX1, the slider
@@ -1448,6 +1459,11 @@ const HP_TOP_DB: i32 = -4;
 const SPK_TOP_DB: i32 = -12;
 
 pub fn set_volume(v: f32) {
+    let pct = format!("{:.2}", v.clamp(0.0, 1.0));
+    if run("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]) &&
+       run("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &pct]) {
+        return;
+    }
     let Some(ctl) = mixer_control() else { return };
     if ctl.starts_with("RX4 Digital") || ctl.starts_with("RX3 Digital") {
         // Speaker (RX4 on the WCD9306, RX3 on the WCD9302) and headphones or
@@ -1483,7 +1499,7 @@ fn btctl(args: &[&str]) -> String {
     // BlueZ and the device list stayed empty
     let mut full = vec!["-n", "/usr/libexec/cheip/cheip-helper", "btctl"];
     full.extend_from_slice(args);
-    let out = Command::new("doas").args(&full).output();
+    let out = Command::new("sudo").args(&full).output();
     match out {
         Ok(o) if o.status.success() || !o.stdout.is_empty() => String::from_utf8_lossy(&o.stdout).to_string(),
         _ => Command::new("bluetoothctl").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default(),

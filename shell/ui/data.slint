@@ -54,6 +54,7 @@ export global Sys {
     in property <bool> charging: false;
     // Real hardware present? On the phone they stay false until read from sysfs
     in property <bool> has-battery: true;
+    in-out property <bool> show-battery-pct: false;
     in property <bool> has-wifi: true;
     in property <bool> has-cell: true;
     // mobile network: 0..4 bars and the generation ("4G", "3G", "2G", "")
@@ -256,6 +257,110 @@ export global Sys {
 
 export struct WlLayer { x: length, y: length, w: length, h: length, img: image }
 
+export global I18n {
+    in-out property <string> lang: "en";
+    in-out property <string> lang-name: "English";
+    callback set-lang(string);
+
+    in-out property <string> all-apps: "All apps";
+    in-out property <string> search-apps: "Search apps...";
+    in-out property <string> notifications: "Notifications";
+    in-out property <string> no-notifications: "No notifications";
+    in-out property <string> clear-all: "Clear all";
+    in-out property <string> done: "Done";
+    in-out property <string> cancel: "Cancel";
+    in-out property <string> remove: "Remove";
+    in-out property <string> uninstall: "Uninstall";
+    in-out property <string> app-info: "App info";
+    in-out property <string> edit-home: "Edit home screen";
+    in-out property <string> add-dock: "Add to dock";
+    in-out property <string> remove-dock: "Remove from dock";
+    in-out property <string> dock-full: "Dock is full";
+    in-out property <string> delete-folder: "Delete folder";
+    in-out property <string> dex-apps: "DeX · Apps";
+    in-out property <string> dex-pc: "PC";
+    in-out property <string> dex-pc-on: "PC ●";
+    in-out property <string> swipe-exit: "Swipe up again to exit";
+    in-out property <string> power-off: "Power off";
+    in-out property <string> restart: "Restart";
+    in-out property <string> lock: "Lock";
+    in-out property <string> logout: "Log out (SDDM)";
+    in-out property <string> restarting: "Restarting";
+    in-out property <string> powering-off: "Powering off";
+    in-out property <string> charging: "Charging";
+    in-out property <string> select-all: "Select all";
+    in-out property <string> copy: "Copy";
+    in-out property <string> cut: "Cut";
+    in-out property <string> paste: "Paste";
+    in-out property <string> clipboard: "Clipboard";
+    in-out property <string> settings: "Settings";
+    in-out property <string> search-settings: "Search settings";
+    in-out property <string> network: "Network & internet";
+    in-out property <string> network-sub: "Wi-Fi, mobile data, airplane mode";
+    in-out property <string> devices: "Connected devices";
+    in-out property <string> devices-sub: "Bluetooth, USB";
+    in-out property <string> apps: "Apps";
+    in-out property <string> apps-sub: "Installed apps, permissions";
+    in-out property <string> notifs-row: "Notifications";
+    in-out property <string> notifs-sub: "Do Not Disturb, app alerts";
+    in-out property <string> battery: "Battery";
+    in-out property <string> storage: "Storage";
+    in-out property <string> sound: "Sound & vibration";
+    in-out property <string> sound-sub: "Volume, haptics, ringtone";
+    in-out property <string> display: "Display & touch";
+    in-out property <string> display-sub: "Brightness, scale, rotation, timeout";
+    in-out property <string> wallpaper: "Wallpaper & home";
+    in-out property <string> wallpaper-sub: "Style, app names, widgets, icons";
+    in-out property <string> a11y: "Accessibility";
+    in-out property <string> a11y-sub: "Reduce animations";
+    in-out property <string> security: "Security & lock screen";
+    in-out property <string> security-sub: "PIN, pattern, lock screen shortcuts";
+    in-out property <string> location: "Location";
+    in-out property <string> android-apps: "Android apps";
+    in-out property <string> system: "System";
+    in-out property <string> system-sub: "Language, keyboard, time, reset";
+    in-out property <string> update: "System update";
+    in-out property <string> about: "About phone";
+    in-out property <string> language: "Language & keyboard";
+    in-out property <string> language-sub: "System language, keyboard layouts, T9";
+    in-out property <string> system-language: "System language";
+    in-out property <string> kbd-layouts: "Keyboard layouts";
+    in-out property <string> kbd-t9: "T9 word suggestions";
+    in-out property <string> kbd-t9-sub: "Predictive words & Chinese Pinyin bar";
+    in-out property <string> kbd-preview: "Key popup preview";
+    in-out property <string> brightness: "Brightness";
+    in-out property <string> adaptive-bright: "Adaptive brightness";
+    in-out property <string> rotation: "Rotation";
+    in-out property <string> auto-rotate: "Auto-rotate screen";
+    in-out property <string> display-scale: "Display scale";
+    in-out property <string> scale-compact: "2.5x — Compact";
+    in-out property <string> scale-default: "3.0x — Default";
+    in-out property <string> scale-large: "3.5x — Large";
+    in-out property <string> night-light: "Night Light";
+    in-out property <string> sys-nav: "System navigation";
+    in-out property <string> nav-3btn: "3-button navigation";
+    in-out property <string> nav-gesture: "Gesture navigation";
+    in-out property <string> screen-timeout: "Screen timeout";
+    in-out property <string> frame-rate: "Frame rate";
+    in-out property <string> edit-tiles: "Edit tiles";
+    in-out property <string> add-tiles: "Add tiles";
+}
+
+export struct FloatWin {
+    id: string,
+    title: string,
+    wl-app: bool,
+    wl-id: int,
+    has-frame: bool,
+    frame: image,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    minimized: bool,
+    maximized: bool,
+}
+
 export global Shell {
     // Short vibration for system buttons
     callback haptic();
@@ -265,12 +370,38 @@ export global Shell {
     // Boot animation (off in the web demo screenshots)
     in-out property <bool> show-splash: true;
     in-out property <ScreenId> screen: ScreenId.lock;
-    // Power key: screen black (AMOLED pixels off) and touches ignored
+    // Screen off: black, touches ignored; touch-freeze: 3-finger gesture shield
     in property <bool> screen-off: false;
+    in-out property <bool> touch-freeze: false;
     // Charger plugged in: short full-screen animation
     in property <bool> charge-anim: false;
     in-out property <bool> controls-open: false;
     in-out property <bool> app-open: false;
+    // Multi-window floating overlay manager (Samsung DeX & floating windows)
+    in-out property <bool> float-open: false;
+    in-out property <[FloatWin]> float-wins;
+    callback detach-to-float();
+    callback dock-float();
+    callback float-win-move(int, length, length);
+    callback float-win-resize(int, length, length, length, length);
+    callback float-win-commit-size(int);
+    callback float-win-focus(int);
+    callback float-win-toggle-min(int);
+    callback float-win-toggle-max(int);
+    callback float-win-dock(int);
+    callback float-win-close(int);
+    callback float-win-touch(int, int, int, length, length);
+    // Samsung DeX-style desktop mode on phone + wireless PC web stream
+    in-out property <bool> dex-mode: false;
+    in-out property <bool> dex-start-open: false;
+    in-out property <bool> dex-stream: false;
+    in-out property <string> dex-stream-url: "";
+    callback toggle-dex-stream();
+    // Auto-refresh installed desktop apps & live UI scale selector
+    callback refresh-apps();
+    callback open-drawer-index(int, length, length);
+    in-out property <string> ui-scale: "3";
+    callback set-scale(string);
     // Outside app (Wayland: the browser, later Android) in the app window:
     // its latest picture, drawn by the compositor thread
     in-out property <bool> wl-app: false;
@@ -300,6 +431,7 @@ export global Shell {
     in-out property <length> from-h: -1px;
     in-out property <bool> searching: false;
     in property <[AppEntry]> apps;
+    in property <[AppEntry]> drawer-apps;
     in property <[AppEntry]> dock;
     in property <[RecentItem]> recents;
     callback open-app(string, length, length, length);
@@ -435,59 +567,36 @@ export global Notes {
 }
 
 export global Cam {
-    in property <bool> available: false;
-    // a problem to show over the picture ("" = none)
-    in property <string> message: "Camera sensor not supported on this model yet";
-    // the preview, already turned upright
-    in property <image> frame;
-    // frames are coming in
-    in property <bool> live: false;
-    // "12 MP · 4:3"
-    in property <string> label: "";
-    // the rear lens button ("1×", "0.5×"); "" when there is one rear lens
-    in property <string> lens: "";
-    in property <bool> front: false;
-    in property <bool> can-flip: false;
-    in property <bool> has-flash: false;
-    // 0 off, 1 on for photos, 2 torch
-    in-out property <int> flash: 0;
-    // 0 photo, 1 video
+    in-out property <bool> available: false;
+    in-out property <bool> has-frame: false;
+    in-out property <image> frame;
+    in-out property <image> last-photo;
+    in-out property <bool> has-last-photo: false;
+    in-out property <bool> front: false;
+    in-out property <bool> flash-on: false;
+    in-out property <bool> flash-fx: false;
+    in-out property <string> label: "1× · 35mm Main";
+    in-out property <string> message: "Starting camera…";
+    in-out property <bool> live: false;
+    in-out property <bool> recording: false;
     in-out property <int> mode: 0;
-    // a photo is being taken
-    in property <bool> busy: false;
-    in property <bool> recording: false;
-    in property <string> rec-time: "0:00";
-    in property <image> last;
-    in property <bool> has-last: false;
-    // the last photo or video, full screen
-    in property <bool> review: false;
-    in property <image> review-image;
-    in property <string> review-title: "";
-    // every lens on the side in use, as zoom labels ("0.5×", "1×"), and the
-    // one in use (Camera Lite's row of pills over the picture)
-    in property <[string]> lenses;
-    in property <int> lens-cur: 0;
-    callback pick-lens(int);
-    // self-timer: 0, 3 or 10 seconds; counting: what is left
-    in property <int> timer: 0;
-    in property <int> counting: 0;
-    callback timer-next();
-    // 0 = 4:3, 1 = 16:9 (photos are cut to it)
-    in property <int> aspect: 0;
-    callback aspect-next();
-    in property <bool> grid: false;
+    in-out property <bool> level: false;
+    in-out property <bool> grid: false;
     callback grid-toggle();
-    // the level line (an option of the app): on, and how far the phone leans
-    in property <bool> level: false;
-    in property <float> roll: 0;
-    in property <bool> roll-ok: false;
-    callback shutter();
+    in-out property <bool> pro-open: false;
+    in-out property <int> focus-pos: 300;
+    in-out property <int> manual-exp: 0;
+    in-out property <bool> af-busy: false;
+    in-out property <float> zoom: 1.0;
+    in-out property <int> lens: 1; // 0=0.5x UW, 1=1x Main 35mm, 2=3x Tele 85mm
+    callback shoot();
     callback flip();
-    callback next-lens();
-    callback flash-mode();
-    callback set-mode(int);
-    callback open-last();
-    callback close-review();
+    callback toggle-flash();
+    callback set-focus(int);
+    callback select-lens(int);
+    callback set-exp(int);
+    callback auto-focus();
+    callback open-gallery();
 }
 
 // TV remote, filled by ctl_remote.rs on devices that ship an infrared helper

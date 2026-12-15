@@ -42,6 +42,7 @@ pub fn wire(ui: &AppWindow, st: &Shared) {
         let mut s = st.borrow_mut();
         apply_from(ui, &s);
         sync_dark_toggle(ui, &mut s);
+        push_apps(ui, &s);
     }
     let g = ui.global::<Style>();
     macro_rules! setter {
@@ -60,10 +61,10 @@ pub fn wire(ui: &AppWindow, st: &Shared) {
             }));
         };
     }
-    setter!(on_set_theme, theme_mode, false);
-    setter!(on_set_wallpaper, wallpaper, false);
-    setter!(on_set_palette, palette, false);
-    setter!(on_set_scheme, scheme, false);
+    setter!(on_set_theme, theme_mode, true);
+    setter!(on_set_wallpaper, wallpaper, true);
+    setter!(on_set_palette, palette, true);
+    setter!(on_set_scheme, scheme, true);
     setter!(on_set_icon_shape, icon_shape, false);
     setter!(on_set_icon_pack, icon_pack, true);
 }
