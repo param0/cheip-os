@@ -287,12 +287,45 @@ pub struct Sms {
     pub outgoing: bool,
 }
 
+/// Decode octal UTF-8 escapes (\320\227...) and basic C escapes produced by `mmcli -K`
+pub fn unescape_mmcli(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if i + 3 < bytes.len()
+                && (b'0'..=b'3').contains(&bytes[i + 1])
+                && (b'0'..=b'7').contains(&bytes[i + 2])
+                && (b'0'..=b'7').contains(&bytes[i + 3])
+            {
+                let v = ((bytes[i + 1] - b'0') << 6)
+                    | ((bytes[i + 2] - b'0') << 3)
+                    | (bytes[i + 3] - b'0');
+                out.push(v);
+                i += 4;
+                continue;
+            }
+            match bytes[i + 1] {
+                b'n' => { out.push(b'\n'); i += 2; continue; }
+                b'r' => { out.push(b'\r'); i += 2; continue; }
+                b't' => { out.push(b'\t'); i += 2; continue; }
+                b'\\' => { out.push(b'\\'); i += 2; continue; }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn sms_from(path: &str, kv: &HashMap<String, String>) -> Sms {
     let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
     Sms {
         path: path.to_string(),
-        number: get("sms.content.number"),
-        text: get("sms.content.text"),
+        number: unescape_mmcli(&get("sms.content.number")),
+        text: unescape_mmcli(&get("sms.content.text")),
         timestamp: get("sms.properties.timestamp"),
         outgoing: get("sms.properties.pdu-type") == "submit",
     }

@@ -216,6 +216,11 @@ pub fn same_number(a: &str, b: &str) -> bool {
         d.strip_prefix("0039").or_else(|| d.strip_prefix("39").filter(|r| r.len() >= 9)).unwrap_or(&d).to_string()
     };
     let (x, y) = (norm(a), norm(b));
+    if x.is_empty() && y.is_empty() {
+        let ta = a.trim();
+        let tb = b.trim();
+        return !ta.is_empty() && ta.eq_ignore_ascii_case(tb);
+    }
     !x.is_empty() && x == y
 }
 
