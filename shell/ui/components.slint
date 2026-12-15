@@ -251,19 +251,29 @@ export component AppIcon inherits Rectangle {
         color: root.fg; font-family: Theme.display; font-weight: 700; font-size: root.size * 0.38;
         horizontal-alignment: center; vertical-alignment: center;
     }
-    if root.app.has-picture: Rectangle {
+    // Приложения со своей картинкой (Linux, Android, из магазина) стояли на
+    // прямоугольнике со скруглением, поэтому при форме «печенье», «клевер» или
+    // «солнышко» выбивались из ряда остальных. Теперь под ними та же фигура,
+    // что и под значками системы, а картинка вписана внутрь неё.
+    if root.app.has-picture: Path {
         width: root.size; height: root.size;
-        border-radius: Style.icon-shape == 0 ? root.size / 2 : root.size * 0.32;
-        background: root.pack == 1 ? transparent : root.bg;
-        border-width: root.pack == 3 ? 1.5px : 0px;
-        border-color: Theme.outline;
-        clip: true;
-        Image {
-            source: root.app.picture;
-            width: root.pack == 1 ? root.size : root.size * 0.86;
-            height: root.pack == 1 ? root.size : root.size * 0.86;
-            image-fit: contain;
-        }
+        commands: IconShape.path;
+        viewbox-width: 100; viewbox-height: 100;
+        fill: root.pack == 1 ? @linear-gradient(165deg, root.app.tone.brighter(0.38) 0%, root.app.tone 52%, root.app.tone.darker(0.28) 100%) : root.bg;
+        stroke: root.pack == 3 ? Theme.outline : transparent;
+        stroke-width: root.pack == 3 ? 1.5px : 0px;
+        animate fill { duration: Theme.slow; }
+    }
+    if root.app.has-picture: Image {
+        source: root.app.picture;
+        // у круга и квадрата с мягкими углами картинке можно быть крупнее,
+        // у вырезных фигур она иначе вылезает за край
+        property <float> k: Style.icon-shape <= 1 ? 0.78 : 0.62;
+        x: (root.size - self.width) / 2;
+        y: (root.size - self.height) / 2;
+        width: root.size * self.k;
+        height: root.size * self.k;
+        image-fit: contain;
     }
     // a folder: frosted tile with up to four small icons, like the Pixel
     if root.app.folder: Rectangle {

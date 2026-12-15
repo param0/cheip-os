@@ -1544,10 +1544,19 @@ fn denied_devices(cam: bool, mic: bool) -> Vec<String> {
     let mut deny = |p: std::path::PathBuf| {
         out.extend(["--dev-bind".to_string(), "/dev/null".to_string(), p.to_string_lossy().to_string()]);
     };
+    // Only character devices: a phone can have a /dev/media DIRECTORY next to
+    // its /dev/media0 node (Qualcomm CAMSS on the Nubia Z60 Ultra does), and
+    // bwrap refuses to bind /dev/null over a directory -- "Destination is not
+    // a file /dev/media". It then exits before the app starts, so every Linux
+    // app died at once with nothing on screen but "Opening...".
+    let char_dev = |e: &std::fs::DirEntry| {
+        use std::os::unix::fs::FileTypeExt;
+        e.file_type().map(|t| t.is_char_device()).unwrap_or(false)
+    };
     if cam {
         for e in std::fs::read_dir("/dev").into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("video") || n.starts_with("media") || n.starts_with("v4l-subdev") {
+            if (n.starts_with("video") || n.starts_with("media") || n.starts_with("v4l-subdev")) && char_dev(&e) {
                 deny(e.path());
             }
         }
@@ -1555,7 +1564,7 @@ fn denied_devices(cam: bool, mic: bool) -> Vec<String> {
     if mic {
         for e in std::fs::read_dir("/dev/snd").into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("pcm") && n.ends_with('c') {
+            if n.starts_with("pcm") && n.ends_with('c') && char_dev(&e) {
                 deny(e.path());
             }
         }

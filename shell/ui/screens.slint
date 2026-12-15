@@ -1994,7 +1994,11 @@ component QsTile inherits Rectangle {
         x: (root.width - root.ic) / 2 + (8px - (root.width - root.ic) / 2) * root.wide;
         y: (root.height - root.ic) / 2;
         width: root.ic; height: root.ic; border-radius: root.ic / 2;
-        background: (root.on ? Theme.on-primary.with-alpha(0.12) : Theme.container-highest).with-alpha(root.wide);
+        // with-alpha ЗАДАЁТ прозрачность, а не умножает: вложенный вызов стирал
+        // 0.12, круг становился сплошным on-primary и значок того же цвета
+        // пропадал в нём. У раскрытых плиток "Интернет" и "Bluetooth" на
+        // месте значка был чёрный кружок.
+        background: root.on ? Theme.on-primary.with-alpha(0.12 * root.wide) : Theme.container-highest.with-alpha(root.wide);
         Icon { d: root.glyph; tint: root.on ? Theme.on-primary : Theme.on-surface-variant; size: 24px; }
     }
     if root.wide > 0.05: VerticalLayout {
@@ -2153,18 +2157,6 @@ export component ControlsPanel inherits Rectangle {
         x: 21px; y: 60px;
         text: Sys.date; color: Theme.on-surface-variant; font-family: Theme.body; font-size: 13px;
     }
-    RoundButton {
-        x: root.cw - 150px; y: 28px; icon: Icons.edit; fill: Theme.container-high;
-        clicked => { Sys.qs-edit = true; }
-    }
-    RoundButton {
-        x: root.cw - 102px; y: 28px; icon: Icons.power; fill: Theme.container-high;
-        clicked => { Shell.controls-open = false; Shell.power-menu = true; }
-    }
-    RoundButton {
-        x: root.cw - 54px; y: 28px; icon: Icons.gear-f; fill: Theme.container-high;
-        clicked => { Shell.controls-open = false; Settings.open-page(""); Shell.open-app("settings", root.width - 54px, 30px, 44px); }
-    }
 
     // Quick settings, like Android: the first pull shows one row of four
     // tiles over the notifications; pulling again on the tiles opens them
@@ -2242,6 +2234,23 @@ export component ControlsPanel inherits Rectangle {
         }
     }
 
+    // Объявлены ПОСЛЕ обработчика жеста выше: он начинается с y 0, накрывает
+    // эти три кнопки и, стоя позже в списке, забирал себе каждое касание по
+    // ним -- правка плиток, выключение и настройки из шторки не открывались.
+    // Поднимать их через z нельзя: тогда они всплывают и над правкой плиток,
+    // где налезают на её кнопки «Сбросить» и «Готово».
+    RoundButton {
+        x: root.cw - 150px; y: 28px; icon: Icons.edit; fill: Theme.container-high;
+        clicked => { Sys.qs-edit = true; }
+    }
+    RoundButton {
+        x: root.cw - 102px; y: 28px; icon: Icons.power; fill: Theme.container-high;
+        clicked => { Shell.controls-open = false; Shell.power-menu = true; }
+    }
+    RoundButton {
+        x: root.cw - 54px; y: 28px; icon: Icons.gear-f; fill: Theme.container-high;
+        clicked => { Shell.controls-open = false; Settings.open-page(""); Shell.open-app("settings", root.width - 54px, 30px, 44px); }
+    }
     if root.land: Rectangle { x: root.cw - 1px; y: 32px; width: 1px; height: parent.height - 64px; background: Theme.outline-variant.with-alpha(0.5); }
     // Notifiche
     Flickable {

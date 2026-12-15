@@ -182,7 +182,7 @@ pub fn push_threads(ui: &AppWindow, st: &State) {
                     initial: initial(&name),
                     name: name.into(),
                     number: number.into(),
-                    last: (if last.state == "failed" { format!("Not sent: {}", last.text) } else if last.outgoing { format!("You: {}", last.text) } else { last.text }).into(),
+                    last: one_line(&if last.state == "failed" { format!("Not sent: {}", last.text) } else if last.outgoing { format!("You: {}", last.text) } else { last.text }).into(),
                     when: when(last.ts, now).into(),
                     unread: unread as i32,
                     selected,
@@ -191,6 +191,31 @@ pub fn push_threads(ui: &AppWindow, st: &State) {
             .collect(),
     ));
     push_sel(ui, st);
+}
+
+/// Одна строка для списка переписок: у SMS внутри бывают переводы строк (так
+/// приходят сообщения операторов), а Text показывает их как настоящие переносы
+/// -- строка вылезала из пузырька переписки вниз, на фон. Высота строки
+/// списка постоянная, поэтому текст предпросмотра должен быть однострочным.
+fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c == '\n' || c == '\r' || c == '\t' {
+            space = true;
+            continue;
+        }
+        if c == ' ' {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
 }
 
 /// How many are ticked, and the name when it is one conversation

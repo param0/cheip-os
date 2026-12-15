@@ -579,7 +579,10 @@ export component CameraApp inherits Rectangle {
             y: 12px; width: 70px; height: 24px; border-radius: 12px; background: Theme.on-primary;
             Text { text: "● REC"; color: #ff3b30; font-family: Theme.body; font-size: 12px; font-weight: 600; }
         }
-        if Cam.has-frame && !Cam.front: Rectangle {
+        // Видны и пока кадра нет: при переключении объектива has-frame
+        // падает на пару секунд, вместе с ним пропадали сами кнопки выбора --
+        // нажать на другой объектив было нечем, пока новый не поднимется.
+        if !Cam.front: Rectangle {
             x: (parent.width - 156px) / 2;
             y: parent.height - (Cam.pro-open ? 154px : 44px);
             width: 156px; height: 34px; border-radius: 17px; background: #000000aa;
@@ -603,7 +606,7 @@ export component CameraApp inherits Rectangle {
                 }
             }
         }
-        if Cam.has-frame && Cam.front: Rectangle {
+        if Cam.front: Rectangle {
             x: (parent.width - 94px) / 2;
             y: parent.height - (Cam.pro-open ? 104px : 44px);
             width: 94px; height: 32px; border-radius: 16px; background: #00000099;

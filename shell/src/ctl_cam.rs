@@ -138,10 +138,23 @@ pub fn start(ui: &AppWindow) {
     if !want_front {
         let init_pos = cam.get_focus_pos();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1800));
-            let _ = std::process::Command::new("sudo")
-                .args(["-n", "/usr/libexec/cheip/cheip-helper", "cam-focus", &init_pos.to_string(), &lens.to_string()])
-                .status();
+            // Два захода вместо одного в 1.8 с: мотор отзывается, только когда
+            // сенсор под током, а это случается, как поднимется конвейер.
+            // Первый заход пораньше -- если он успел, резкость наводится
+            // заметно быстрее; второй добирает случаи, когда конвейер
+            // поднимался дольше обычного. Повторная запись той же позиции
+            // ничего не меняет, поэтому второй заход безвреден.
+            for wait in [900u64, 1100] {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                let ok = std::process::Command::new("sudo")
+                    .args(["-n", "/usr/libexec/cheip/cheip-helper", "cam-focus", &init_pos.to_string(), &lens.to_string()])
+                    .status()
+                    .map(|st| st.success())
+                    .unwrap_or(false);
+                if ok {
+                    break;
+                }
+            }
         });
     }
     let weak = ui.as_weak();
@@ -201,7 +214,12 @@ pub fn start(ui: &AppWindow) {
             // Поэтому при загрузке системы её делает ещё и
             // cheip-cam-arm.service -- тогда первое открытие приложения
             // обходится одной пробой.
+            // Только сверхширокоугольная (lens 0): подготовка написана под
+            // ov50e40 на 6-0021 и перевключает питание ИМЕННО ему. Для
+            // основной и перископа она бесполезна, а стоит до двадцати
+            // секунд -- из-за неё главная камера и открывалась так долго.
             let want_arm = !want_front
+                && lens == 0
                 && std::path::Path::new("/etc/cheip-cam-arm").exists();
 
             for attempt in 0..3 {
