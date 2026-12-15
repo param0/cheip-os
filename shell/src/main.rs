@@ -55,6 +55,18 @@ fn main() -> Result<(), slint::PlatformError> {
     // The whole shell stays locked in RAM, heap included. 0.6.26 unlocked the
     // heap after the start to save memory: it went to the swap (17 MB
     // resident, 05/12) and every touch and frame waited for it to come back
+    if std::env::var("CHEIP_CAMERA_ONLY").map(|v| v == "1").unwrap_or(false) {
+        let store = Store::open(Store::data_dir());
+        let _state = controller::wire(&ui, store, chrono::Local::now().naive_local(), true);
+        let sh = ui.global::<cheip_shell::Shell>();
+        sh.set_screen(cheip_shell::ScreenId::Home);
+        sh.set_app_id("camera".into());
+        sh.set_app_open(true);
+        cheip_shell::ctl_cam::start(&ui);
+        let res = ui.run();
+        cheip_shell::ctl_cam::stop();
+        return res;
+    }
     let store = Store::open(Store::data_dir());
     let _state = controller::wire(&ui, store, chrono::Local::now().naive_local(), true);
     let _timers = controller::start_timers(&ui, &_state);
